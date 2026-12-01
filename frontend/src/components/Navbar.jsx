@@ -2,7 +2,7 @@ import React, { useContext, useState } from 'react';
 import { Link, useNavigate, useLocation } from 'react-router-dom';
 import { AuthContext } from '../context/AuthContext';
 import { ThemeContext } from '../context/ThemeContext';
-import { LogOut, PieChart, Users, Home, Scale, StickyNote, Wallet, UserCircle, CreditCard, Sun, Moon, Landmark } from 'lucide-react';
+import { LogOut, PieChart, Users, Home, Scale, StickyNote, Wallet, UserCircle, CreditCard, Sun, Moon, Landmark, Vault } from 'lucide-react';
 import Avatar from './Avatar';
 import ProfileModal from './ProfileModal';
 
@@ -55,6 +55,13 @@ const Navbar = () => {
                         >
                             <Users size={16} />
                             <span className="hidden md:inline">Groups</span>
+                        </Link>
+                        <Link
+                            to="/vaults"
+                            className={`flex items-center gap-1 px-1.5 md:px-2.5 py-1 text-xs md:text-sm rounded-lg transition-all duration-300 ${location.pathname.startsWith('/vaults') ? 'bg-indigo-50 text-indigo-600 dark:bg-indigo-950/40 dark:text-indigo-400 font-medium' : 'text-gray-500 dark:text-gray-400 hover:text-indigo-600 dark:hover:text-indigo-400 hover:bg-gray-50 dark:hover:bg-slate-800/50'}`}
+                        >
+                            <Vault size={16} />
+                            <span className="hidden md:inline">Vault</span>
                         </Link>
                         <Link
                             to="/settlements"

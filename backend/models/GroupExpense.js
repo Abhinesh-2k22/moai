@@ -25,6 +25,26 @@ const GroupExpenseSchema = new mongoose.Schema({
         type: Date,
         default: Date.now
     },
+    fundingSource: {
+        type: String,
+        enum: ['personal', 'treasury'],
+        default: 'personal'
+    },
+    useVaultCredit: {
+        type: Boolean,
+        default: true
+    },
+    enteredBy: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'User'
+    },
+    updatedBy: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'User'
+    },
+    lastUpdatedAt: {
+        type: Date
+    },
     // Array of who owes what
     splits: [{
         userId: {
@@ -39,6 +59,6 @@ const GroupExpenseSchema = new mongoose.Schema({
             required: true
         }
     }]
-});
+}, { timestamps: true });
 
 module.exports = mongoose.model('GroupExpense', GroupExpenseSchema);

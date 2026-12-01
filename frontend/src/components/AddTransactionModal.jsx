@@ -3,6 +3,7 @@ import api from '../api/axios';
 import { X, Check } from 'lucide-react';
 import { AuthContext } from '../context/AuthContext';
 import CategoryDropdown from './CategoryDropdown';
+import { getNowISTDateTimeInput, toISTDateTimeInput, toISTISOString } from '../utils/istTime';
 
 const AddTransactionModal = ({ isOpen, onClose, onTransactionAdded, recentCategories = [], transactionToEdit = null }) => {
     const { user } = useContext(AuthContext);
@@ -10,11 +11,7 @@ const AddTransactionModal = ({ isOpen, onClose, onTransactionAdded, recentCatego
     const [type, setType] = useState('expense');
     const [category, setCategory] = useState('');
     const [description, setDescription] = useState('');
-    const [date, setDate] = useState(() => {
-        const now = new Date();
-        now.setMinutes(now.getMinutes() - now.getTimezoneOffset());
-        return now.toISOString().slice(0, 16);
-    });
+    const [date, setDate] = useState(() => getNowISTDateTimeInput());
 
     const [isSubmitting, setIsSubmitting] = useState(false);
 
@@ -50,7 +47,7 @@ const AddTransactionModal = ({ isOpen, onClose, onTransactionAdded, recentCatego
             setCategory(transactionToEdit.category || '');
             setDescription(transactionToEdit.description || '');
             if (transactionToEdit.date) {
-                setDate(new Date(new Date(transactionToEdit.date).getTime() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 16));
+                setDate(toISTDateTimeInput(transactionToEdit.date));
             }
             if (transactionToEdit.investmentType) {
                 setInvestmentType(transactionToEdit.investmentType);
@@ -132,7 +129,7 @@ const AddTransactionModal = ({ isOpen, onClose, onTransactionAdded, recentCatego
                 amount: Number(amount),
                 type,
                 description,
-                date
+                date: toISTISOString(date)
             };
 
             // Add type-specific fields
@@ -240,9 +237,7 @@ const AddTransactionModal = ({ isOpen, onClose, onTransactionAdded, recentCatego
         setType('expense');
         setCategory('');
         setDescription('');
-        const now = new Date();
-        now.setMinutes(now.getMinutes() - now.getTimezoneOffset());
-        setDate(now.toISOString().slice(0, 16));
+        setDate(getNowISTDateTimeInput());
         setRecipientInput('');
         setSelectedRecipient(null);
         setShowSuggestions(false);
@@ -462,10 +457,10 @@ const AddTransactionModal = ({ isOpen, onClose, onTransactionAdded, recentCatego
 
                     {/* Date */}
                     <div>
-                        <label className="block text-xs font-bold text-gray-500 dark:text-gray-400 uppercase mb-1.5">Date & Time</label>
+                        <label className="block text-xs font-bold text-gray-500 dark:text-gray-400 uppercase mb-1.5">Date & Time (IST)</label>
                         <input
                             type="datetime-local"
-                            className="w-full px-4 py-3 bg-gray-50 dark:bg-slate-950 border border-gray-250 dark:border-slate-800 rounded-xl focus:ring-2 focus:ring-indigo-500 focus:bg-white dark:focus:bg-slate-950 outline-none text-gray-900 dark:text-white transition-all"
+                            className="w-full min-w-0 px-4 py-3 bg-gray-50 dark:bg-slate-950 border border-gray-250 dark:border-slate-800 rounded-xl focus:ring-2 focus:ring-indigo-500 focus:bg-white dark:focus:bg-slate-950 outline-none text-sm sm:text-base text-gray-900 dark:text-white transition-all"
                             value={date}
                             onChange={(e) => setDate(e.target.value)}
                             required

@@ -3,14 +3,17 @@ import api from '../api/axios';
 import { AuthContext } from '../context/AuthContext';
 import { getMemberId, getMemberLabel } from '../utils/groupMembers';
 import CategoryDropdown from './CategoryDropdown';
-import { X, DollarSign, Users, FileText, Calendar } from 'lucide-react';
+import { getNowISTDateTimeInput, toISTDateTimeInput, toISTISOString } from '../utils/istTime';
+import { X, DollarSign, Users, FileText, Calendar, Vault as VaultIcon, Wallet, Info } from 'lucide-react';
 
-const AddGroupExpenseModal = ({ isOpen, onClose, group, onExpenseAdded, expenseToEdit }) => {
+const AddGroupExpenseModal = ({ isOpen, onClose, group, onExpenseAdded, expenseToEdit, vaultLedger }) => {
     const { user } = useContext(AuthContext);
     const [description, setDescription] = useState('');
     const [amount, setAmount] = useState('');
     const [payerId, setPayerId] = useState('');
-    const [date, setDate] = useState(new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 16));
+    const [fundingSource, setFundingSource] = useState('personal'); // 'treasury' | 'personal'
+    const [useVaultCredit, setUseVaultCredit] = useState(true);
+    const [date, setDate] = useState(() => getNowISTDateTimeInput());
     const [loading, setLoading] = useState(false);
     const [selectedMemberIds, setSelectedMemberIds] = useState([]);
     const [category, setCategory] = useState('');
@@ -29,9 +32,11 @@ const AddGroupExpenseModal = ({ isOpen, onClose, group, onExpenseAdded, expenseT
                 // Edit Mode: Pre-fill data
                 setDescription(expenseToEdit.description);
                 setAmount(expenseToEdit.amount);
-                setDate(new Date(new Date(expenseToEdit.date).getTime() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 16));
+                setDate(toISTDateTimeInput(expenseToEdit.date));
 
-                // Set Payer
+                // Set Payer & Vault Funding
+                setFundingSource(expenseToEdit.fundingSource === 'treasury' ? 'treasury' : 'personal');
+                setUseVaultCredit(expenseToEdit.useVaultCredit !== false);
                 if (expenseToEdit.payerId) {
                     setPayerId(expenseToEdit.payerId._id);
                 } else if (expenseToEdit.payerGuestName) {
@@ -58,10 +63,14 @@ const AddGroupExpenseModal = ({ isOpen, onClose, group, onExpenseAdded, expenseT
                 setSplitMode('equally');
                 setSplitValues({});
 
-                // Default pay
+                // Default pay & Vault Funding
+                const hasTripVaultFunds = group.isVaultTrip && (vaultLedger?.totals?.totalRemainingVault || 0) > 0.01;
+                setFundingSource(hasTripVaultFunds ? 'treasury' : 'personal');
+                setUseVaultCredit(true);
                 if (group.members.length > 0) {
-                    const firstMember = group.members[0];
-                    setPayerId(getMemberId(firstMember));
+                    const meMember = group.members.find(m => m.userId && (m.userId._id || m.userId) === user?.id);
+                    const defaultMember = meMember || group.members[0];
+                    setPayerId(getMemberId(defaultMember));
                 }
             }
         }
@@ -122,7 +131,7 @@ const AddGroupExpenseModal = ({ isOpen, onClose, group, onExpenseAdded, expenseT
     const resetForm = () => {
         setDescription('');
         setAmount('');
-        setDate(new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 16));
+        setDate(getNowISTDateTimeInput());
     };
 
     if (!isOpen || !group) return null;
@@ -219,12 +228,19 @@ const AddGroupExpenseModal = ({ isOpen, onClose, group, onExpenseAdded, expenseT
             const payload = {
                 description,
                 amount: totalAmount,
-                date,
+                date: toISTISOString(date),
                 splits: finalSplits
             };
 
+            if (group.isVaultTrip) {
+                payload.fundingSource = fundingSource;
+                payload.useVaultCredit = fundingSource === 'treasury' ? true : useVaultCredit;
+            }
+
             // Payer Logic
-            if (payerId.startsWith('guest:')) {
+            if (group.isVaultTrip && fundingSource === 'treasury') {
+                payload.payerId = group.tripAdminId?._id || group.tripAdminId || group.createdBy;
+            } else if (payerId.startsWith('guest:')) {
                 payload.payerGuestName = payerId.split(':')[1];
             } else {
                 payload.payerId = payerId;
@@ -300,7 +316,70 @@ const AddGroupExpenseModal = ({ isOpen, onClose, group, onExpenseAdded, expenseT
                         </div>
                     </div>
 
-                    {/* Paid By */}
+                    {/* Vault Trip Funding Source Selector */}
+                    {group.isVaultTrip && (
+                        <div className="p-3.5 rounded-xl bg-violet-50/70 dark:bg-violet-950/25 border border-violet-200/70 dark:border-violet-900/50 space-y-3">
+                            <div className="flex justify-between items-center">
+                                <label className="text-xs font-bold uppercase text-violet-700 dark:text-violet-300 flex items-center gap-1.5">
+                                    <VaultIcon size={14} />
+                                    Funding Source
+                                </label>
+                                <span className="text-[11px] font-bold text-emerald-600 dark:text-emerald-400">
+                                    Trip Vault Left: ₹{(vaultLedger?.totals?.totalRemainingVault || 0).toFixed(2)}
+                                </span>
+                            </div>
+                            <div className="grid grid-cols-2 gap-2">
+                                <button
+                                    type="button"
+                                    onClick={() => setFundingSource('treasury')}
+                                    className={`py-2.5 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 border transition-all cursor-pointer ${
+                                        fundingSource === 'treasury'
+                                            ? 'bg-violet-600 text-white border-violet-600 shadow-md'
+                                            : 'bg-white dark:bg-slate-900 text-gray-600 dark:text-gray-300 border-gray-200 dark:border-slate-800'
+                                    }`}
+                                >
+                                    <VaultIcon size={14} />
+                                    Vault Treasury
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={() => setFundingSource('personal')}
+                                    className={`py-2.5 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 border transition-all cursor-pointer ${
+                                        fundingSource === 'personal'
+                                            ? 'bg-indigo-600 text-white border-indigo-600 shadow-md'
+                                            : 'bg-white dark:bg-slate-900 text-gray-600 dark:text-gray-300 border-gray-200 dark:border-slate-800'
+                                    }`}
+                                >
+                                    <Wallet size={14} />
+                                    Own Pocket
+                                </button>
+                            </div>
+
+                            {fundingSource === 'treasury' ? (
+                                <p className="text-[11px] text-violet-700 dark:text-violet-300 flex items-start gap-1.5">
+                                    <Info size={14} className="flex-shrink-0 mt-0.5" />
+                                    <span>
+                                        Deducted from <strong>{group.tripAdminId?.name || 'Admin'}&apos;s</strong> held Treasury cash. Any split for outside members or depleted vault wallets will be owed back to {group.tripAdminId?.name || 'Admin'}.
+                                    </span>
+                                </p>
+                            ) : (
+                                <label className="flex items-start gap-2 text-xs text-gray-700 dark:text-gray-300 cursor-pointer pt-1">
+                                    <input
+                                        type="checkbox"
+                                        checked={useVaultCredit}
+                                        onChange={(e) => setUseVaultCredit(e.target.checked)}
+                                        className="mt-0.5 rounded border-gray-300 text-indigo-600 focus:ring-indigo-500"
+                                    />
+                                    <span>
+                                        <strong>Auto-cover splits from Vault wallets</strong> — if a split member has vault funds left, {group.tripAdminId?.name || 'Admin'} will reimburse the payer from the Vault.
+                                    </span>
+                                </label>
+                            )}
+                        </div>
+                    )}
+
+                    {/* Paid By (hidden when Treasury pays) */}
+                    {!(group.isVaultTrip && fundingSource === 'treasury') && (
                     <div>
                         <label className="block text-xs font-bold text-gray-500 dark:text-gray-400 uppercase mb-1.5">Paid By</label>
                         <div className="relative">
@@ -317,13 +396,14 @@ const AddGroupExpenseModal = ({ isOpen, onClose, group, onExpenseAdded, expenseT
                                     const label = getMemberLabel(member, user?.id);
                                     return (
                                         <option key={idx} value={value} className="bg-white dark:bg-slate-900 text-gray-900 dark:text-white">
-                                            {label}
+                                            {label}{group.isVaultTrip && !member.isVaultMember ? ' (Outside Vault)' : ''}
                                         </option>
                                     );
                                 })}
                             </select>
                         </div>
                     </div>
+                    )}
 
                     {/* Split With */}
                     <div>
@@ -429,13 +509,13 @@ const AddGroupExpenseModal = ({ isOpen, onClose, group, onExpenseAdded, expenseT
 
                     {/* Date */}
                     <div>
-                        <label className="block text-xs font-bold text-gray-500 dark:text-gray-400 uppercase mb-1.5">Date</label>
+                        <label className="block text-xs font-bold text-gray-500 dark:text-gray-400 uppercase mb-1.5">Date & Time (IST)</label>
                         <div className="relative">
-                            <Calendar className="absolute left-4 top-1/2 -translate-y-1/2 text-gray-400 dark:text-gray-500" size={20} />
+                            <Calendar className="absolute left-4 top-1/2 -translate-y-1/2 text-gray-400 dark:text-gray-500 pointer-events-none" size={20} />
                             <input
                                 type="datetime-local"
                                 required
-                                className="w-full pl-12 pr-4 py-3 bg-gray-50 dark:bg-slate-950 border border-gray-200 dark:border-slate-800 rounded-xl focus:ring-2 focus:ring-indigo-500 focus:bg-white dark:focus:bg-slate-950 outline-none transition-all text-gray-900 dark:text-white"
+                                className="w-full min-w-0 pl-12 pr-3 py-3 bg-gray-50 dark:bg-slate-950 border border-gray-200 dark:border-slate-800 rounded-xl focus:ring-2 focus:ring-indigo-500 focus:bg-white dark:focus:bg-slate-950 outline-none transition-all text-sm sm:text-base text-gray-900 dark:text-white"
                                 value={date}
                                 onChange={(e) => setDate(e.target.value)}
                             />

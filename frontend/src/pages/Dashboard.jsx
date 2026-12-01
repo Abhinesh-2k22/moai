@@ -1,13 +1,15 @@
 import React, { useState, useEffect, useContext } from 'react';
+import { Link } from 'react-router-dom';
 import api from '../api/axios';
 import { AuthContext } from '../context/AuthContext';
 import AddTransactionModal from '../components/AddTransactionModal';
-import { Plus, TrendingUp, TrendingDown, DollarSign, Trash2, Calendar, Tag, Wallet, Clock, Pencil } from 'lucide-react';
-import { format } from 'date-fns';
+import { Plus, TrendingUp, TrendingDown, DollarSign, Trash2, Calendar, Tag, Wallet, Clock, Pencil, Vault as VaultIcon, ShieldCheck, ArrowRight } from 'lucide-react';
+import { formatISTFullDate, formatISTTime } from '../utils/istTime';
 
 const Dashboard = () => {
     const { user } = useContext(AuthContext);
     const [transactions, setTransactions] = useState([]);
+    const [vaultCustody, setVaultCustody] = useState(null);
     const [summary, setSummary] = useState({
         income: 0,
         expense: 0,
@@ -25,10 +27,12 @@ const Dashboard = () => {
 
     const fetchData = async () => {
         try {
-            const [txRes, settleRes] = await Promise.all([
+            const [txRes, settleRes, vaultRes] = await Promise.all([
                 api.get('/transactions'),
-                api.get('/settlements')
+                api.get('/settlements'),
+                api.get('/vaults/custody/summary').catch(() => ({ data: null }))
             ]);
+            setVaultCustody(vaultRes.data);
 
             const allTransactions = txRes.data;
             const settlementsData = settleRes.data;
@@ -209,6 +213,44 @@ const Dashboard = () => {
                 </div>
             </div>
 
+            {/* Vault Custody & Savings Strip (shown when user participates in Vaults) */}
+            {vaultCustody && vaultCustody.totalVaults > 0 && (
+                <Link
+                    to="/vaults"
+                    className="glass-card p-4 rounded-2xl border border-violet-200/70 dark:border-violet-900/50 bg-gradient-to-r from-violet-50/50 via-white/50 to-amber-50/40 dark:from-violet-950/20 dark:via-slate-900/60 dark:to-amber-950/15 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3 hover:shadow-md transition-all"
+                >
+                    <div className="flex flex-wrap items-center gap-5">
+                        <div className="flex items-center gap-2.5">
+                            <div className="p-2 rounded-xl bg-violet-100 dark:bg-violet-950/50 text-violet-600 dark:text-violet-400">
+                                <VaultIcon size={18} />
+                            </div>
+                            <div>
+                                <p className="text-[10px] font-bold uppercase text-gray-400">Your Vault Savings</p>
+                                <p className="text-base font-bold text-emerald-600 dark:text-emerald-400">
+                                    ₹{(vaultCustody.myVaultSavingsTotal || 0).toFixed(2)}
+                                </p>
+                            </div>
+                        </div>
+                        {vaultCustody.adminVaultCount > 0 && (
+                            <div className="flex items-center gap-2.5 pl-0 sm:pl-5 sm:border-l border-gray-200 dark:border-slate-800">
+                                <div className="p-2 rounded-xl bg-amber-100 dark:bg-amber-950/50 text-amber-600 dark:text-amber-400">
+                                    <ShieldCheck size={18} />
+                                </div>
+                                <div>
+                                    <p className="text-[10px] font-bold uppercase text-amber-700 dark:text-amber-400">Held in Vaults (Admin Custody)</p>
+                                    <p className="text-base font-bold text-amber-700 dark:text-amber-300">
+                                        ₹{(vaultCustody.adminHeldTotal || 0).toFixed(2)}
+                                    </p>
+                                </div>
+                            </div>
+                        )}
+                    </div>
+                    <span className="text-xs font-bold text-indigo-600 dark:text-indigo-400 flex items-center gap-1">
+                        Manage Vaults <ArrowRight size={14} />
+                    </span>
+                </Link>
+            )}
+
             {/* Recent Transactions */}
             <div className="glass-card rounded-2xl overflow-hidden">
                 <div className="p-6 border-b border-gray-100 dark:border-slate-800/80 flex justify-between items-center">
@@ -247,10 +289,10 @@ const Dashboard = () => {
                                                 <div className="flex flex-col">
                                                     <div className="flex items-center gap-2 font-medium">
                                                         <Calendar size={16} className="text-gray-400 dark:text-gray-500" />
-                                                        {format(new Date(tx.date), 'MMM dd, yyyy')}
+                                                        {formatISTFullDate(tx.date)}
                                                     </div>
                                                     <div className="text-xs text-gray-400 dark:text-gray-500 ml-6">
-                                                        {format(new Date(tx.date), 'hh:mm a')}
+                                                        {formatISTTime(tx.date)} IST
                                                     </div>
                                                 </div>
                                             </td>

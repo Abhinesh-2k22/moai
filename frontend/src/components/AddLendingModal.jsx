@@ -1,28 +1,32 @@
 import React, { useState } from 'react';
 import { X, Calendar, DollarSign, User, FileText } from 'lucide-react';
 import api from '../api/axios';
+import { getNowISTDateInput, toISTISOString } from '../utils/istTime';
 
 const AddLendingModal = ({ isOpen, onClose, onAdded }) => {
-    const [formData, setFormData] = useState({
+    const [formData, setFormData] = useState(() => ({
         type: 'lend', // lend or borrow
         otherPersonName: '',
         amount: '',
         description: '',
         dueDate: '',
-        date: new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().split('T')[0]
-    });
+        date: getNowISTDateInput()
+    }));
 
     const handleSubmit = async (e) => {
         e.preventDefault();
         try {
-            await api.post('/settlements/personal', formData);
+            await api.post('/settlements/personal', {
+                ...formData,
+                date: toISTISOString(formData.date)
+            });
             setFormData({
                 type: 'lend',
                 otherPersonName: '',
                 amount: '',
                 description: '',
                 dueDate: '',
-                date: new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().split('T')[0]
+                date: getNowISTDateInput()
             });
             onAdded();
             onClose();

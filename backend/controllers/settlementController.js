@@ -5,6 +5,22 @@ const DummyUser = require('../models/DummyUser');
 const GroupExpense = require('../models/GroupExpense');
 const Group = require('../models/Group');
 const mongoose = require('mongoose');
+const { computeVaultTripLedger, toIdStr } = require('../utils/vaultLedger');
+
+const resolveNameForKey = (group, key) => {
+    if (!group) return key;
+    if (key.startsWith('guest:')) {
+        const gKey = key.slice(6);
+        const m = group.members.find(mem => mem.guestName && mem.guestName.toLowerCase() === gKey);
+        return m ? `${m.guestName} (Guest)` : `${gKey} (Guest)`;
+    }
+    const m = group.members.find(mem => mem.userId && toIdStr(mem.userId) === key);
+    if (m && m.userId && m.userId.name) return m.userId.name;
+    if (group.tripAdminId && toIdStr(group.tripAdminId) === key && group.tripAdminId.name) {
+        return group.tripAdminId.name;
+    }
+    return 'Unknown';
+};
 
 const calculateAllBalances = async (req, perspective = null) => {
     try {
@@ -57,7 +73,19 @@ const calculateAllBalances = async (req, perspective = null) => {
         // 0. Name-to-ID Mapping (Bucket Unification)
         const groups = isDummy
             ? await mongoose.model('Group').find({ 'members.dummyUserId': new mongoose.Types.ObjectId(perspective.id) })
-            : await mongoose.model('Group').find({ 'members.userId': userIdObj });
+                .populate('members.userId', 'name')
+                .populate('tripAdminId', 'name')
+            : await mongoose.model('Group').find({
+                $or: [
+                    { 'members.userId': userIdObj },
+                    { tripAdminId: userIdObj }
+                ]
+            })
+                .populate('members.userId', 'name')
+                .populate('tripAdminId', 'name');
+
+        const vaultTripGroups = groups.filter(g => g.isVaultTrip);
+        const vaultTripIdSet = new Set(vaultTripGroups.map(g => g._id.toString()));
 
         const nameToId = {};
         groups.forEach(g => {
@@ -120,11 +148,13 @@ const calculateAllBalances = async (req, perspective = null) => {
             balances[otherId].total += amount;
         };
 
-        // Process Expenses
+        // Process Expenses (normal groups only; Vault Trips are computed below via Waterfall Ledger)
         expenses.forEach(exp => {
+            const groupId = exp.groupId ? (exp.groupId._id || exp.groupId).toString() : 'unknown';
+            if (vaultTripIdSet.has(groupId)) return;
+
             const payerKey = getCanonicalKey(exp.payerId, exp.payerGuestName);
             const payerName = exp.payerId ? (exp.payerId.name || exp.payerId) : `${exp.payerGuestName} (Guest)`;
-            const groupId = exp.groupId ? (exp.groupId._id || exp.groupId).toString() : 'unknown';
             const groupName = exp.groupId ? exp.groupId.name : 'Unknown Group';
 
             const payerIsMe = payerKey === userIdStr || (exp.payerGuestName && userName && exp.payerGuestName.toLowerCase() === userName.toLowerCase());
@@ -156,13 +186,14 @@ const calculateAllBalances = async (req, perspective = null) => {
             }
         });
 
-        // Adjust for Settlements (canonical keys)
+        // Adjust for Settlements (canonical keys; normal groups only)
         settlements.forEach(settle => {
             if (settle.type === 'personal') return;
+            const groupId = settle.groupId ? (settle.groupId._id || settle.groupId).toString() : null;
+            if (groupId && vaultTripIdSet.has(groupId)) return;
 
             const fromKey = getCanonicalKey(settle.fromUserId, settle.fromGuestName);
             const toKey = getCanonicalKey(settle.toUserId, settle.toGuestName);
-            const groupId = settle.groupId ? (settle.groupId._id || settle.groupId).toString() : null;
             const groupName = 'Settlement/Payment';
 
             const fromIsMe = fromKey === userIdStr || (settle.fromGuestName && userName && settle.fromGuestName.toLowerCase() === userName.toLowerCase());
@@ -190,6 +221,24 @@ const calculateAllBalances = async (req, perspective = null) => {
                 else updateBreakdown(partyKey, 'settlement', 'general', 'General Settlement', -settle.amount);
             }
         });
+
+        // Process Vault Trip Groups using deterministic Waterfall Ledger
+        const myKey = isDummy ? `guest:${userName.toLowerCase()}` : userIdStr;
+        for (const vGroup of vaultTripGroups) {
+            const gid = vGroup._id.toString();
+            const [vExpenses, vSettlements] = await Promise.all([
+                GroupExpense.find({ groupId: vGroup._id }),
+                Settlement.find({ groupId: vGroup._id, confirmed: true, type: { $ne: 'personal' } })
+            ]);
+            const ledger = computeVaultTripLedger(vGroup, vExpenses, vSettlements);
+            const myDirected = ledger.directed[myKey] || {};
+            for (const [otherKey, amt] of Object.entries(myDirected)) {
+                if (otherKey === myKey || Math.abs(amt) <= 0.01) continue;
+                const otherName = resolveNameForKey(vGroup, otherKey);
+                initBalance(otherKey, otherName);
+                updateBreakdown(otherKey, 'group', gid, `${vGroup.name} (Vault)`, amt);
+            }
+        }
 
         // Process Personal Transactions
         personalTx.forEach(tx => {
@@ -369,10 +418,21 @@ exports.settleAll = async (req, res) => {
 
         const groupBalances = {}; // groupId -> amount (stats from perspective of fromUserId)
 
-        // Calculate
+        // Vault Trip groups involving fromUserId
+        const userVaultTrips = await Group.find({
+            isVaultTrip: true,
+            $or: [
+                { 'members.userId': fromUserId },
+                { tripAdminId: fromUserId }
+            ]
+        });
+        const vaultTripIdSet = new Set(userVaultTrips.map(g => g._id.toString()));
+
+        // Calculate normal groups
         expenses.forEach(exp => {
             if (!exp.groupId) return;
             const gid = exp.groupId._id.toString();
+            if (vaultTripIdSet.has(gid) || exp.groupId.isVaultTrip) return;
             if (!groupBalances[gid]) groupBalances[gid] = 0;
 
             if (exp.payerId && exp.payerId.toString() === fromUserId || exp.payerGuestName === fromUserName) {
@@ -408,6 +468,7 @@ exports.settleAll = async (req, res) => {
 
         existingSettlements.forEach(s => {
             const gid = s.groupId ? s.groupId.toString() : 'general';
+            if (vaultTripIdSet.has(gid)) return;
             if (!groupBalances[gid]) groupBalances[gid] = 0;
 
             const fromId = s.fromUserId ? s.fromUserId.toString() : null;
@@ -421,6 +482,20 @@ exports.settleAll = async (req, res) => {
                 groupBalances[gid] -= s.amount;
             }
         });
+
+        // Add Vault Trip pairwise balances using Waterfall Ledger
+        for (const vGroup of userVaultTrips) {
+            const gid = vGroup._id.toString();
+            const [vExpenses, vSettlements] = await Promise.all([
+                GroupExpense.find({ groupId: vGroup._id }),
+                Settlement.find({ groupId: vGroup._id, confirmed: true, type: { $ne: 'personal' } })
+            ]);
+            const ledger = computeVaultTripLedger(vGroup, vExpenses, vSettlements);
+            const directedAmt = ledger.directed[fromUserId]?.[toUserId] || 0;
+            if (Math.abs(directedAmt) > 0.01) {
+                groupBalances[gid] = directedAmt;
+            }
+        }
 
         // Create new Settlements
         const settlementPromises = [];
@@ -510,11 +585,17 @@ exports.settleContact = async (req, res) => {
             const expenses = await GroupExpense.find(expensesQuery).populate('groupId');
 
             const groupBalances = {};
+            const contactVaultTrips = await Group.find({
+                isVaultTrip: true,
+                'members.guestName': party1Name
+            });
+            const contactVaultTripIds = new Set(contactVaultTrips.map(g => g._id.toString()));
 
             // Calculate
             expenses.forEach(exp => {
                 if (!exp.groupId) return;
                 const gid = exp.groupId._id.toString();
+                if (contactVaultTripIds.has(gid) || exp.groupId.isVaultTrip) return;
                 if (!groupBalances[gid]) groupBalances[gid] = 0;
 
                 const party2Paid = (exp.payerId && party2Id && exp.payerId.toString() === party2Id.toString()) ||
@@ -562,6 +643,7 @@ exports.settleContact = async (req, res) => {
 
             existingSettlements.forEach(s => {
                 const gid = s.groupId ? s.groupId.toString() : 'general';
+                if (contactVaultTripIds.has(gid)) return;
                 if (!groupBalances[gid]) groupBalances[gid] = 0;
 
                 const sFromId = s.fromUserId ? s.fromUserId.toString() : null;
@@ -576,7 +658,25 @@ exports.settleContact = async (req, res) => {
                 }
             });
 
-            // Create new Settlements
+            // Add Vault Trip pairwise balances using Waterfall Ledger
+            const party1Key = `guest:${party1Name.toLowerCase()}`;
+            const party2Key = party2Id ? party2Id.toString() : (party2Name ? `guest:${party2Name.toLowerCase()}` : null);
+            if (party2Key) {
+                for (const vGroup of contactVaultTrips) {
+                    const gid = vGroup._id.toString();
+                    const [vExpenses, vSettlements] = await Promise.all([
+                        GroupExpense.find({ groupId: vGroup._id }),
+                        Settlement.find({ groupId: vGroup._id, confirmed: true, type: { $ne: 'personal' } })
+                    ]);
+                    const ledger = computeVaultTripLedger(vGroup, vExpenses, vSettlements);
+                    const directedAmt = ledger.directed[party2Key]?.[party1Key] || 0;
+                    if (Math.abs(directedAmt) > 0.01) {
+                        groupBalances[gid] = directedAmt;
+                    }
+                }
+            }
+
+            // Create new Settlements for contact
             const settlementPromises = [];
             for (const [gid, amount] of Object.entries(groupBalances)) {
                 if (Math.abs(amount) > 0.01) {
@@ -642,13 +742,16 @@ exports.createSettlement = async (req, res) => {
             }
         }
 
+        const resolvedFromUserId = fromUserId ? fromUserId : (fromGuestName ? undefined : currentUserId);
+        const resolvedToUserId = toUserId ? toUserId : (toGuestName ? undefined : currentUserId);
+
         const newSettlement = new Settlement({
             groupId,
             type: type || 'group',
-            fromUserId: fromUserId || currentUserId,
-            fromGuestName: fromUserId ? undefined : (fromGuestName || undefined),
-            toUserId: toUserId || currentUserId,
-            toGuestName: toUserId ? undefined : (toGuestName || undefined),
+            fromUserId: resolvedFromUserId,
+            fromGuestName: resolvedFromUserId ? undefined : (fromGuestName || undefined),
+            toUserId: resolvedToUserId,
+            toGuestName: resolvedToUserId ? undefined : (toGuestName || undefined),
             amount,
             paymentMethodId,
             confirmed: true

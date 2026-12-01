@@ -2,13 +2,14 @@ const Transaction = require('../models/Transaction');
 const GroupExpense = require('../models/GroupExpense');
 const GroupExpenseUserMeta = require('../models/GroupExpenseUserMeta');
 const mongoose = require('mongoose');
+const { parseISTDate } = require('../utils/istDate');
 
 exports.getTransactions = async (req, res) => {
     try {
         const transactions = await Transaction.find({ userId: req.user.id }).lean();
 
         const groupExpenses = await GroupExpense.find({ 'splits.userId': req.user.id })
-            .populate('groupId', 'name')
+            .populate('groupId', 'name isVaultTrip vaultId')
             .populate('payerId', 'name')
             .lean();
 
@@ -37,6 +38,8 @@ exports.getTransactions = async (req, res) => {
                 description: `${ge.description} (Group: ${groupName})`,
                 date: ge.date,
                 isGroupExpense: true,
+                isVaultTrip: !!ge.groupId?.isVaultTrip,
+                fundingSource: ge.fundingSource || 'personal',
                 groupExpenseId: ge._id,
                 groupId: ge.groupId ? ge.groupId._id : null,
                 payerName: ge.payerId ? ge.payerId.name : ge.payerGuestName,
@@ -58,6 +61,7 @@ exports.addTransaction = async (req, res) => {
     const { amount, type, category, description, date, investmentType, recipientUserId, recipientDummyId, paymentMethodId, paymentMethodName } = req.body;
 
     try {
+        const parsedDate = parseISTDate(date);
         if (type === 'lend' || type === 'borrow') {
             if (!recipientUserId && !recipientDummyId) {
                 return res.status(400).json({ msg: 'Recipient is required' });
@@ -68,7 +72,7 @@ exports.addTransaction = async (req, res) => {
                 amount,
                 type,
                 description,
-                date,
+                date: parsedDate,
                 status: 'confirmed',
                 category: type === 'lend' ? 'Lending' : 'Borrowing',
                 paymentMethodName: paymentMethodName || 'Unspecified'
@@ -95,7 +99,7 @@ exports.addTransaction = async (req, res) => {
                 amount,
                 type: reciprocalType,
                 description,
-                date,
+                date: parsedDate,
                 status: 'confirmed',
                 linkedTransactionId: transaction._id,
                 recipientUserId: req.user.id,
@@ -118,7 +122,7 @@ exports.addTransaction = async (req, res) => {
             type,
             category,
             description,
-            date,
+            date: parsedDate,
             investmentType,
             paymentMethodId: paymentMethodId || undefined,
             paymentMethodName: paymentMethodName || 'Unspecified'
@@ -149,7 +153,7 @@ exports.updateTransaction = async (req, res) => {
         transaction.type = type || transaction.type;
         transaction.category = category || transaction.category;
         if (description !== undefined) transaction.description = description;
-        if (date) transaction.date = date;
+        if (date) transaction.date = parseISTDate(date);
         if (investmentType) transaction.investmentType = investmentType;
         if (paymentMethodId) transaction.paymentMethodId = paymentMethodId;
         if (paymentMethodName) transaction.paymentMethodName = paymentMethodName;

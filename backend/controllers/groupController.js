@@ -3,13 +3,21 @@ const User = require('../models/User');
 const DummyUser = require('../models/DummyUser');
 const GroupExpense = require('../models/GroupExpense');
 const Settlement = require('../models/Settlement');
+const Vault = require('../models/Vault');
+const { computeVaultTripLedger, toIdStr, buildNameToIdMap, getMemberKeyFromDoc } = require('../utils/vaultLedger');
+const { loadVaultComputed } = require('./vaultController');
 
 const isGroupSettled = async (groupId) => {
     const expenses = await GroupExpense.find({ groupId });
     const settlements = await Settlement.find({ groupId, confirmed: true });
+    const group = await Group.findById(groupId);
+
+    if (group && group.isVaultTrip) {
+        const ledger = computeVaultTripLedger(group, expenses, settlements);
+        return ledger.isSettled;
+    }
 
     let balances = {};
-    const group = await Group.findById(groupId);
     const nameToId = {};
     if (group) {
         group.members.forEach(m => {
@@ -77,10 +85,19 @@ exports.createGroup = async (req, res) => {
 
 exports.getGroups = async (req, res) => {
     try {
-        const groups = await Group.find({ 'members.userId': req.user.id })
+        const groups = await Group.find({
+            $or: [
+                { 'members.userId': req.user.id },
+                { tripAdminId: req.user.id },
+                { supportAdminId: req.user.id }
+            ]
+        })
             .populate('members.userId', 'name email profilePic')
             .populate('members.dummyUserId', 'name description')
             .populate('members.addedBy', 'name')
+            .populate('vaultId', 'name adminId supportAdminId')
+            .populate('tripAdminId', 'name email profilePic')
+            .populate('supportAdminId', 'name email profilePic')
             .sort({ createdAt: -1 });
         res.json(groups);
     } catch (err) {
@@ -104,18 +121,52 @@ exports.addMember = async (req, res) => {
             return res.status(400).json({ msg: 'Group is frozen. Resume the group to add members.' });
         }
 
-        if (group.createdBy.toString() !== req.user.id) {
-            return res.status(401).json({ msg: 'Only the group owner can add members' });
+        const isAuthorizedManager = group.isVaultTrip
+            ? ((group.tripAdminId && group.tripAdminId.toString() === req.user.id) ||
+                (group.supportAdminId && group.supportAdminId.toString() === req.user.id) ||
+                group.createdBy.toString() === req.user.id)
+            : group.createdBy.toString() === req.user.id;
+
+        if (!isAuthorizedManager) {
+            return res.status(401).json({ msg: group.isVaultTrip ? 'Only the vault admin or support admin can add trip members' : 'Only the group owner can add members' });
         }
 
-        const expenseCount = await GroupExpense.countDocuments({ groupId });
+        // For normal groups, require settled balances before adding members mid-stream.
+        // For Vault Trips, allow late joiners (pre-trip booking support) with openingVaultBalance snapshotted!
+        if (!group.isVaultTrip) {
+            const expenseCount = await GroupExpense.countDocuments({ groupId });
 
-        if (expenseCount > 0) {
-            const settled = await isGroupSettled(groupId);
-            if (!settled) {
-                return res.status(400).json({ msg: 'Cannot add members because the group has unsettled balances. Please settle all debts first.' });
+            if (expenseCount > 0) {
+                const settled = await isGroupSettled(groupId);
+                if (!settled) {
+                    return res.status(400).json({ msg: 'Cannot add members because the group has unsettled balances. Please settle all debts first.' });
+                }
             }
         }
+
+        // Check if this late joiner belongs to the parent Vault (so we snapshot their vault wallet!)
+        let vaultSummaryData = null;
+        let vaultNameMap = {};
+        if (group.isVaultTrip && group.vaultId) {
+            vaultSummaryData = await loadVaultComputed(group.vaultId);
+            if (vaultSummaryData?.vault) {
+                vaultNameMap = buildNameToIdMap(vaultSummaryData.vault.members);
+            }
+        }
+
+        const resolveVaultInfo = (userId, gName) => {
+            if (!vaultSummaryData?.vault) return { isVaultMember: false, openingVaultBalance: 0 };
+            const targetKey = userId ? toIdStr(userId) : (gName ? `guest:${gName.toLowerCase()}` : null);
+            const inVault = vaultSummaryData.vault.members.some(
+                (m) => getMemberKeyFromDoc(m, vaultNameMap) === targetKey
+            );
+            if (!inVault) return { isVaultMember: false, openingVaultBalance: 0 };
+            const memberSum = vaultSummaryData.summary.perMember.find((m) => m.key === targetKey);
+            return {
+                isVaultMember: true,
+                openingVaultBalance: memberSum ? Math.max(0, memberSum.remainingBalance) : 0
+            };
+        };
 
         if (dummyUserId) {
             const contact = await DummyUser.findById(dummyUserId);
@@ -130,10 +181,12 @@ exports.addMember = async (req, res) => {
                 return res.status(400).json({ msg: 'Contact already in group' });
             }
 
+            const vInfo = resolveVaultInfo(null, contact.name);
             group.members.push({
                 guestName: contact.name,
                 dummyUserId: contact._id,
-                addedBy: req.user.id
+                addedBy: req.user.id,
+                ...vInfo
             });
         } else {
             if (email) {
@@ -146,13 +199,15 @@ exports.addMember = async (req, res) => {
                     return res.status(400).json({ msg: 'User already in group' });
                 }
 
-                group.members.push({ userId: userToAdd.id });
+                const vInfo = resolveVaultInfo(userToAdd.id, null);
+                group.members.push({ userId: userToAdd.id, ...vInfo });
             } else if (guestName) {
                 const lowerName = guestName.toLowerCase();
                 if (group.members.some(m => m.guestName && m.guestName.toLowerCase() === lowerName && !m.dummyUserId)) {
                     return res.status(400).json({ msg: 'Guest already in group' });
                 }
-                group.members.push({ guestName, addedBy: req.user.id });
+                const vInfo = resolveVaultInfo(null, guestName);
+                group.members.push({ guestName, addedBy: req.user.id, ...vInfo });
             } else {
                 return res.status(400).json({ msg: 'Please provide email, guestName, or dummyUserId' });
             }
@@ -163,7 +218,10 @@ exports.addMember = async (req, res) => {
         const updatedGroup = await Group.findById(groupId)
             .populate('members.userId', 'name email profilePic')
             .populate('members.dummyUserId', 'name description')
-            .populate('members.addedBy', 'name');
+            .populate('members.addedBy', 'name')
+            .populate('vaultId', 'name adminId supportAdminId')
+            .populate('tripAdminId', 'name email profilePic')
+            .populate('supportAdminId', 'name email profilePic');
         res.json(updatedGroup);
 
     } catch (err) {
@@ -177,13 +235,27 @@ exports.getGroup = async (req, res) => {
         const group = await Group.findById(req.params.id)
             .populate('members.userId', 'name email profilePic')
             .populate('members.dummyUserId', 'name description')
-            .populate('members.addedBy', 'name');
+            .populate('members.addedBy', 'name')
+            .populate('vaultId', 'name adminId supportAdminId')
+            .populate('tripAdminId', 'name email profilePic')
+            .populate('supportAdminId', 'name email profilePic');
 
         if (!group) {
             return res.status(404).json({ msg: 'Group not found' });
         }
 
-        if (!group.members.some(member => member.userId && member.userId._id.toString() === req.user.id)) {
+        const isMember = group.members.some(member => member.userId && member.userId._id.toString() === req.user.id);
+        const isTripAdmin = group.tripAdminId && group.tripAdminId._id.toString() === req.user.id;
+        const isSupportAdmin = group.supportAdminId && group.supportAdminId._id.toString() === req.user.id;
+        let isParentVaultMember = false;
+        if (!isMember && !isTripAdmin && !isSupportAdmin && group.isVaultTrip && group.vaultId) {
+            const parentVault = await Vault.findById(group.vaultId._id || group.vaultId);
+            if (parentVault && parentVault.members.some(m => m.userId && m.userId.toString() === req.user.id)) {
+                isParentVaultMember = true;
+            }
+        }
+
+        if (!isMember && !isTripAdmin && !isSupportAdmin && !isParentVaultMember) {
             return res.status(401).json({ msg: 'Not authorized' });
         }
 
@@ -206,6 +278,14 @@ exports.updateGroupStatus = async (req, res) => {
         const group = await Group.findById(groupId);
         if (!group) {
             return res.status(404).json({ msg: 'Group not found' });
+        }
+
+        if (group.isVaultTrip) {
+            return res.status(400).json({
+                msg: group.status === 'closed'
+                    ? 'Closed Vault Trips are permanently locked to preserve the Vault ledger.'
+                    : 'Use "End Trip" to close a Vault Trip once all settlements are ₹0.'
+            });
         }
 
         if (group.createdBy.toString() !== req.user.id) {

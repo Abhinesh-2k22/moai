@@ -5,11 +5,20 @@ const GroupExpenseUserMeta = require('../models/GroupExpenseUserMeta');
 const PaymentMethod = require('../models/PaymentMethod');
 const groupExpenseMetaController = require('./groupExpenseMetaController');
 const mongoose = require('mongoose');
+const { computeVaultTripLedger, toIdStr } = require('../utils/vaultLedger');
+const { parseISTDate } = require('../utils/istDate');
 
 const assertGroupWritable = (group) => {
     if (group.status === 'closed') {
         throw Object.assign(new Error('Group is frozen'), { statusCode: 400, msg: 'Group is frozen. Resume the group to modify expenses.' });
     }
+};
+
+const isAuthorizedGroupActor = (group, userId) => {
+    const isMember = group.members.some(m => m.userId && m.userId.toString() === userId);
+    const isTripAdmin = group.isVaultTrip && group.tripAdminId && group.tripAdminId.toString() === userId;
+    const isSupportAdmin = group.isVaultTrip && group.supportAdminId && group.supportAdminId.toString() === userId;
+    return isMember || isTripAdmin || isSupportAdmin;
 };
 
 const saveUserMeta = async (userId, groupExpenseId, { category, paymentMethodId, paymentMethodName }) => {
@@ -36,7 +45,17 @@ const saveUserMeta = async (userId, groupExpenseId, { category, paymentMethodId,
 };
 
 exports.addExpense = async (req, res) => {
-    const { description, amount, splits, payerId, payerGuestName, date, userMeta } = req.body;
+    const {
+        description,
+        amount,
+        splits,
+        payerId,
+        payerGuestName,
+        date,
+        userMeta,
+        fundingSource,
+        useVaultCredit
+    } = req.body;
     const groupId = req.params.groupId;
 
     try {
@@ -47,14 +66,24 @@ exports.addExpense = async (req, res) => {
 
         assertGroupWritable(group);
 
-        if (!group.members.some(m => m.userId && m.userId.toString() === req.user.id)) {
+        if (!isAuthorizedGroupActor(group, req.user.id)) {
             return res.status(401).json({ msg: 'Not authorized' });
         }
+
+        const resolvedFundingSource = (group.isVaultTrip && fundingSource === 'treasury')
+            ? 'treasury'
+            : 'personal';
+        const resolvedUseVaultCredit = group.isVaultTrip
+            ? (resolvedFundingSource === 'treasury' ? true : useVaultCredit !== false)
+            : false;
 
         let finalPayerId = undefined;
         let finalPayerGuestName = undefined;
 
-        if (payerId) {
+        if (resolvedFundingSource === 'treasury') {
+            finalPayerId = group.tripAdminId || group.createdBy;
+            finalPayerGuestName = undefined;
+        } else if (payerId) {
             if (payerId.startsWith('guest:')) {
                 finalPayerGuestName = payerId.split(':')[1];
             } else {
@@ -66,13 +95,19 @@ exports.addExpense = async (req, res) => {
             finalPayerId = req.user.id;
         }
 
+        const now = new Date();
         const newExpense = new GroupExpense({
             groupId,
             payerId: finalPayerId,
             payerGuestName: finalPayerGuestName,
             amount,
             description,
-            date,
+            date: parseISTDate(date),
+            fundingSource: resolvedFundingSource,
+            useVaultCredit: resolvedUseVaultCredit,
+            enteredBy: req.user.id,
+            updatedBy: req.user.id,
+            lastUpdatedAt: now,
             splits
         });
 
@@ -97,19 +132,44 @@ exports.getExpenses = async (req, res) => {
 
         if (startDate || endDate) {
             query.date = {};
-            if (startDate) query.date.$gte = new Date(startDate);
+            if (startDate) query.date.$gte = parseISTDate(`${startDate}T00:00:00+05:30`);
             if (endDate) {
-                const end = new Date(endDate);
-                end.setHours(23, 59, 59, 999);
-                query.date.$lte = end;
+                query.date.$lte = parseISTDate(`${endDate}T23:59:59.999+05:30`);
             }
         }
 
         const expenses = await GroupExpense.find(query)
             .populate('payerId', 'name profilePic')
+            .populate('enteredBy', 'name profilePic')
+            .populate('updatedBy', 'name profilePic')
             .populate('splits.userId', 'name profilePic')
             .sort({ date: -1 });
         res.json(expenses);
+    } catch (err) {
+        console.error(err.message);
+        res.status(500).send('Server error');
+    }
+};
+
+exports.getVaultTripLedger = async (req, res) => {
+    const groupId = req.params.groupId;
+    try {
+        const group = await Group.findById(groupId)
+            .populate('members.userId', 'name email profilePic')
+            .populate('members.dummyUserId', 'name description')
+            .populate('tripAdminId', 'name email profilePic');
+
+        if (!group || !group.isVaultTrip) {
+            return res.status(404).json({ msg: 'Not a Vault Trip group' });
+        }
+
+        const [expenses, settlements] = await Promise.all([
+            GroupExpense.find({ groupId }),
+            Settlement.find({ groupId, confirmed: true })
+        ]);
+
+        const ledger = computeVaultTripLedger(group, expenses, settlements);
+        res.json(ledger);
     } catch (err) {
         console.error(err.message);
         res.status(500).send('Server error');
@@ -124,6 +184,35 @@ exports.getBalances = async (req, res) => {
         const settlements = await Settlement.find({ groupId, confirmed: true });
 
         const group = await mongoose.model('Group').findById(groupId);
+
+        // Vault Trip uses deterministic Waterfall Ledger
+        if (group && group.isVaultTrip) {
+            const ledger = computeVaultTripLedger(group, expenses, settlements);
+            const allKeys = new Set([
+                ...Object.keys(ledger.balances),
+                ...Object.keys(ledger.openingVault)
+            ]);
+            const myDirected = ledger.directed[userIdStr] || {};
+            const formattedBalances = [];
+
+            for (const key of allKeys) {
+                const amount = ledger.balances[key] || 0;
+                const entry = {
+                    key,
+                    amount,
+                    openingVaultBalance: ledger.openingVault[key] || 0,
+                    vaultUsed: ledger.vaultUsed[key] || 0,
+                    remainingVault: ledger.remainingVault[key] || 0
+                };
+                if (key !== userIdStr) {
+                    entry.relativeToMe = myDirected[key] || 0;
+                }
+                formattedBalances.push(entry);
+            }
+
+            return res.json(formattedBalances);
+        }
+
         const nameToId = {};
         if (group) {
             group.members.forEach(m => {
@@ -214,7 +303,16 @@ exports.getBalances = async (req, res) => {
 };
 
 exports.updateExpense = async (req, res) => {
-    const { description, amount, splits, payerId, payerGuestName, date } = req.body;
+    const {
+        description,
+        amount,
+        splits,
+        payerId,
+        payerGuestName,
+        date,
+        fundingSource,
+        useVaultCredit
+    } = req.body;
     const expenseId = req.params.expenseId;
 
     try {
@@ -230,16 +328,26 @@ exports.updateExpense = async (req, res) => {
 
         assertGroupWritable(group);
 
-        if (!group.members.some(m => m.userId && m.userId.toString() === req.user.id)) {
+        if (!isAuthorizedGroupActor(group, req.user.id)) {
             return res.status(401).json({ msg: 'Not authorized' });
         }
 
         expense.description = description;
         expense.amount = amount;
         expense.splits = splits;
-        expense.date = date;
+        expense.date = parseISTDate(date);
+        expense.updatedBy = req.user.id;
+        expense.lastUpdatedAt = new Date();
 
-        if (payerId) {
+        if (group.isVaultTrip && fundingSource !== undefined) {
+            expense.fundingSource = fundingSource === 'treasury' ? 'treasury' : 'personal';
+            expense.useVaultCredit = expense.fundingSource === 'treasury' ? true : useVaultCredit !== false;
+        }
+
+        if (group.isVaultTrip && expense.fundingSource === 'treasury') {
+            expense.payerId = group.tripAdminId || group.createdBy;
+            expense.payerGuestName = undefined;
+        } else if (payerId) {
             if (payerId.startsWith('guest:')) {
                 expense.payerGuestName = payerId.split(':')[1];
                 expense.payerId = undefined;
@@ -275,7 +383,7 @@ exports.deleteExpense = async (req, res) => {
             assertGroupWritable(group);
         }
 
-        if (group && !group.members.some(m => m.userId && m.userId.toString() === req.user.id)) {
+        if (group && !isAuthorizedGroupActor(group, req.user.id)) {
             return res.status(401).json({ msg: 'Not authorized' });
         }
 

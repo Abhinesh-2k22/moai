@@ -1,13 +1,14 @@
 import React, { useState, useEffect, useContext } from 'react';
-import { useParams } from 'react-router-dom';
+import { useParams, Link } from 'react-router-dom';
 import api from '../api/axios';
 import { AuthContext } from '../context/AuthContext';
 import AddGroupExpenseModal from '../components/AddGroupExpenseModal';
 import TagGroupExpenseModal from '../components/TagGroupExpenseModal';
 import ConfirmSettlementModal from '../components/ConfirmSettlementModal';
 import { getMemberLabel, getMemberInitial } from '../utils/groupMembers';
-import { Plus, UserPlus, Clock, ArrowUpRight, ArrowDownLeft, Wallet, X, Pencil, Trash2, Lock, Unlock, Tag } from 'lucide-react';
+import { Plus, UserPlus, Clock, ArrowUpRight, ArrowDownLeft, Wallet, X, Pencil, Trash2, Lock, Unlock, Tag, Vault as VaultIcon, Crown, Plane, CheckCircle2, Award, ArrowLeft } from 'lucide-react';
 import { format, startOfMonth, endOfMonth, subMonths } from 'date-fns';
+import { formatISTShortDate, formatISTDateTime } from '../utils/istTime';
 import Avatar from '../components/Avatar';
 
 const GroupDetail = () => {
@@ -16,6 +17,9 @@ const GroupDetail = () => {
     const [group, setGroup] = useState(null);
     const [expenses, setExpenses] = useState([]);
     const [balances, setBalances] = useState([]);
+    const [vaultLedger, setVaultLedger] = useState(null);
+    const [endingTrip, setEndingTrip] = useState(false);
+    const [postTripSummary, setPostTripSummary] = useState(null);
     const [isExpenseModalOpen, setIsExpenseModalOpen] = useState(false);
     const [editingExpense, setEditingExpense] = useState(null);
     const [expenseMeta, setExpenseMeta] = useState({});
@@ -139,8 +143,39 @@ const GroupDetail = () => {
                 metaMap[m.groupExpenseId] = m;
             });
             setExpenseMeta(metaMap);
+
+            if (groupRes.data?.isVaultTrip) {
+                const ledgerRes = await api.get(`/groups/${id}/expenses/vault-ledger`);
+                setVaultLedger(ledgerRes.data);
+            } else {
+                setVaultLedger(null);
+            }
         } catch (err) {
             console.error(err);
+        }
+    };
+
+    const handleEndVaultTrip = async () => {
+        if (!group?.isVaultTrip || !group?.vaultId || endingTrip) return;
+        const vId = group.vaultId._id || group.vaultId;
+        if (!window.confirm(`End trip "${group.name}"? Once closed, it becomes a permanently archived VAULT group and leftover funds carry forward in your Vault.`)) {
+            return;
+        }
+        setEndingTrip(true);
+        try {
+            const res = await api.post(`/vaults/${vId}/trips/${group._id}/end`);
+            setPostTripSummary({
+                tripName: group.name,
+                vaultId: vId,
+                vaultName: group.vaultId?.name || 'Vault',
+                ...res.data.tripClosedSummary,
+                remainingFund: res.data.vaultSummary?.remainingFund || 0
+            });
+            fetchGroupData();
+        } catch (err) {
+            alert(err.response?.data?.msg || 'Cannot end trip yet');
+        } finally {
+            setEndingTrip(false);
         }
     };
 
@@ -237,22 +272,82 @@ const GroupDetail = () => {
 
     if (!group) return <div className="flex justify-center items-center h-screen bg-gray-50 dark:bg-slate-900"><div className="animate-spin rounded-full h-12 w-12 border-t-2 border-b-2 border-indigo-600"></div></div>;
 
-    const isOwner = group.createdBy === user.id || group.createdBy?._id === user.id;
+    const isVaultTrip = !!group.isVaultTrip;
+    const isTripAdmin = isVaultTrip && (group.tripAdminId === user.id || group.tripAdminId?._id === user.id);
+    const isTripSupportAdmin = isVaultTrip && group.supportAdminId && (group.supportAdminId === user.id || group.supportAdminId?._id === user.id);
+    const isOwner = isVaultTrip
+        ? (isTripAdmin || isTripSupportAdmin)
+        : (group.createdBy === user.id || group.createdBy?._id === user.id);
     const isFrozen = group.status === 'closed';
+    const isTripSettled = vaultLedger ? vaultLedger.isSettled : balances.every(b => Math.abs(b.amount) <= 0.01);
 
     return (
         <div className="space-y-8 animate-fade-in">
+            {/* Vault Trip Banner */}
+            {isVaultTrip && (
+                <div className="glass-card p-5 rounded-2xl border border-violet-200/80 dark:border-violet-900/60 bg-gradient-to-r from-violet-50/70 via-white/60 to-emerald-50/60 dark:from-violet-950/30 dark:via-slate-900/70 dark:to-emerald-950/25">
+                    <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
+                        <div className="space-y-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                                <Link
+                                    to={`/vaults/${group.vaultId?._id || group.vaultId}`}
+                                    className="inline-flex items-center gap-1 text-xs font-bold text-violet-700 dark:text-violet-300 bg-violet-100 dark:bg-violet-950/60 px-2.5 py-1 rounded-full hover:bg-violet-200 transition-colors"
+                                >
+                                    <ArrowLeft size={12} />
+                                    Back to Vault: {group.vaultId?.name || 'Vault'}
+                                </Link>
+                                <span className="px-2.5 py-1 text-xs font-bold rounded-full bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-400 flex items-center gap-1">
+                                    <Crown size={12} />
+                                    Treasury Admin: {group.tripAdminId?.name || 'Admin'}
+                                </span>
+                                {group.supportAdminId?.name && (
+                                    <span className="px-2.5 py-1 text-xs font-bold rounded-full bg-sky-50 dark:bg-sky-950/40 text-sky-700 dark:text-sky-300 flex items-center gap-1">
+                                        Support Admin: {group.supportAdminId.name}
+                                    </span>
+                                )}
+                            </div>
+                        </div>
+
+                        {vaultLedger && (
+                            <div className="flex flex-wrap gap-4 text-xs">
+                                <div>
+                                    <p className="text-gray-400 font-bold uppercase text-[10px]">Trip Vault Pool</p>
+                                    <p className="font-bold text-gray-800 dark:text-white text-sm">₹{vaultLedger.totals.totalOpeningVault.toFixed(2)}</p>
+                                </div>
+                                <div>
+                                    <p className="text-gray-400 font-bold uppercase text-[10px]">Used from Vault</p>
+                                    <p className="font-bold text-rose-600 dark:text-rose-400 text-sm">₹{vaultLedger.totals.totalVaultUsed.toFixed(2)}</p>
+                                </div>
+                                <div>
+                                    <p className="text-gray-400 font-bold uppercase text-[10px]">Trip Vault Left</p>
+                                    <p className="font-bold text-emerald-600 dark:text-emerald-400 text-sm">₹{vaultLedger.totals.totalRemainingVault.toFixed(2)}</p>
+                                </div>
+                                <div>
+                                    <p className="text-gray-400 font-bold uppercase text-[10px]">Total Trip Spend</p>
+                                    <p className="font-bold text-indigo-600 dark:text-indigo-400 text-sm">₹{vaultLedger.totals.totalSpent.toFixed(2)}</p>
+                                </div>
+                            </div>
+                        )}
+                    </div>
+                </div>
+            )}
+
             <div className="glass-card p-8 rounded-2xl relative overflow-hidden">
                 <div className="absolute top-0 right-0 p-8 opacity-5">
-                    <Wallet size={120} className="text-indigo-600 dark:text-indigo-400" />
+                    {isVaultTrip ? <VaultIcon size={120} className="text-violet-600 dark:text-violet-400" /> : <Wallet size={120} className="text-indigo-600 dark:text-indigo-400" />}
                 </div>
 
                 <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4 relative z-10">
                     <div>
-                        <div className="flex items-center gap-3 mb-2">
+                        <div className="flex flex-wrap items-center gap-2.5 mb-2">
                             <h1 className="text-3xl font-bold text-gray-800 dark:text-white">{group.name}</h1>
+                            {isVaultTrip && (
+                                <span className="px-3 py-1 text-xs font-bold rounded-full uppercase tracking-wide bg-violet-100 dark:bg-violet-950/60 text-violet-700 dark:text-violet-300 flex items-center gap-1">
+                                    <VaultIcon size={12} /> VAULT
+                                </span>
+                            )}
                             <span className={`px-3 py-1 text-xs font-bold rounded-full uppercase tracking-wide ${isFrozen ? 'bg-amber-100/30 text-amber-700 dark:text-amber-400' : 'bg-indigo-100/30 text-indigo-700 dark:text-indigo-400'}`}>
-                                {isFrozen ? 'Frozen' : 'Active'}
+                                {isFrozen ? (isVaultTrip ? 'Closed' : 'Frozen') : (isVaultTrip ? 'Live Trip' : 'Active')}
                             </span>
                         </div>
                         <div className="text-gray-500 dark:text-gray-400 flex items-center gap-2">
@@ -291,7 +386,7 @@ const GroupDetail = () => {
                     </div>
 
                     <div className="flex gap-3 w-full md:w-auto flex-wrap">
-                        {isOwner && (
+                        {isOwner && !isVaultTrip && (
                             <button
                                 onClick={handleToggleFreeze}
                                 className="flex-1 md:flex-none flex items-center justify-center gap-2 bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-850 text-gray-700 dark:text-gray-300 px-5 py-2.5 rounded-xl hover:bg-gray-50 dark:hover:bg-slate-800/80 transition-all font-medium shadow-sm cursor-pointer"
@@ -300,10 +395,25 @@ const GroupDetail = () => {
                                 {isFrozen ? 'Resume' : 'Freeze'}
                             </button>
                         )}
+                        {isOwner && isVaultTrip && !isFrozen && (
+                            <button
+                                onClick={handleEndVaultTrip}
+                                disabled={!isTripSettled || endingTrip}
+                                title={isTripSettled ? 'Close trip and archive to Groups with VAULT tag' : 'All trip settlements must be ₹0 before ending the trip'}
+                                className={`flex-1 md:flex-none flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl transition-all font-bold shadow-sm ${
+                                    isTripSettled
+                                        ? 'bg-rose-600 hover:bg-rose-700 text-white cursor-pointer shadow-rose-500/20'
+                                        : 'bg-gray-100 dark:bg-slate-800 text-gray-400 dark:text-gray-500 border border-gray-200 dark:border-slate-700 cursor-not-allowed'
+                                }`}
+                            >
+                                {isTripSettled ? <CheckCircle2 size={18} /> : <Lock size={18} />}
+                                {endingTrip ? 'Closing...' : 'End Trip'}
+                            </button>
+                        )}
                         {isOwner && !isFrozen && (
                             <button
                                 onClick={() => {
-                                    if (expenses.length > 0) {
+                                    if (!isVaultTrip && expenses.length > 0) {
                                         const isSettled = balances.every(b => Math.abs(b.amount) <= 0.01);
                                         if (!isSettled) {
                                             alert('Cannot add members because the group has unsettled balances. Please settle all debts first.');
@@ -313,11 +423,11 @@ const GroupDetail = () => {
                                     setIsAddingMember(!isAddingMember);
                                 }}
                                 className={`flex-1 md:flex-none flex items-center justify-center gap-2 border px-5 py-2.5 rounded-xl transition-all font-medium shadow-sm cursor-pointer ${
-                                    expenses.length > 0 && !balances.every(b => Math.abs(b.amount) <= 0.01)
+                                    !isVaultTrip && expenses.length > 0 && !balances.every(b => Math.abs(b.amount) <= 0.01)
                                     ? 'bg-gray-100 dark:bg-slate-800 border-gray-200 dark:border-slate-700 text-gray-400 dark:text-gray-500 opacity-70 cursor-not-allowed'
                                     : 'bg-white dark:bg-slate-900 border-gray-200 dark:border-slate-850 text-gray-700 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-slate-800/80'
                                 }`}
-                                title={expenses.length > 0 && !balances.every(b => Math.abs(b.amount) <= 0.01) ? "Please settle all debts before adding members" : ""}
+                                title={!isVaultTrip && expenses.length > 0 && !balances.every(b => Math.abs(b.amount) <= 0.01) ? "Please settle all debts before adding members" : ""}
                             >
                                 <UserPlus size={18} />
                                 Add Member
@@ -435,23 +545,30 @@ const GroupDetail = () => {
                             let isMe = false;
                             let toUserId = null;
                             let toGuestName = null;
+                            let matchedMember = null;
 
                             if (b.key.startsWith('guest:')) {
                                 const guestKey = b.key.split(':')[1];
-                                const member = group.members.find(m =>
+                                matchedMember = group.members.find(m =>
                                     m.guestName && m.guestName.toLowerCase() === guestKey
                                 );
-                                name = member ? getMemberLabel(m, user.id) : guestKey;
-                                toGuestName = member?.guestName || guestKey;
+                                name = matchedMember ? getMemberLabel(matchedMember, user.id) : guestKey;
+                                toGuestName = matchedMember?.guestName || guestKey;
                             } else {
-                                const member = group.members.find(m => m.userId && m.userId._id === b.key);
-                                name = member ? member.userId.name : 'Unknown';
+                                matchedMember = group.members.find(m => m.userId && m.userId._id === b.key);
+                                if (matchedMember) {
+                                    name = matchedMember.userId.name;
+                                } else if (isVaultTrip && group.tripAdminId && (group.tripAdminId._id || group.tripAdminId) === b.key) {
+                                    name = `${group.tripAdminId.name} (Vault Admin)`;
+                                }
                                 toUserId = b.key;
                                 if (b.key === user.id) isMe = true;
                             }
 
                             const relative = b.relativeToMe || 0;
                             const canSettle = !isMe && Math.abs(relative) > 0.01;
+                            const memberIsVault = isVaultTrip && matchedMember?.isVaultMember;
+                            const memberIsTripAdmin = isVaultTrip && group.tripAdminId && (group.tripAdminId._id || group.tripAdminId) === b.key;
 
                             return (
                                 <div key={b.key} className="glass-card p-4 rounded-xl flex justify-between items-center group hover:shadow-md transition-all">
@@ -461,8 +578,28 @@ const GroupDetail = () => {
                                             {name.charAt(0)}
                                         </div>
                                         <div>
-                                            <p className="font-bold text-gray-800 dark:text-white">{isMe ? 'You' : name}</p>
-                                            <p className="text-xs text-gray-500 dark:text-gray-400">{isMe ? 'Personal Balance' : 'Group Member'}</p>
+                                            <div className="flex items-center gap-1.5 flex-wrap">
+                                                <p className="font-bold text-gray-800 dark:text-white">{isMe ? 'You' : name}</p>
+                                                {memberIsTripAdmin && (
+                                                    <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-amber-100 dark:bg-amber-950/60 text-amber-700 dark:text-amber-400 font-bold">
+                                                        Admin
+                                                    </span>
+                                                )}
+                                                {isVaultTrip && matchedMember && (
+                                                    <span className={`text-[10px] px-1.5 py-0.5 rounded-full font-bold ${
+                                                        memberIsVault
+                                                            ? 'bg-violet-100 dark:bg-violet-950/50 text-violet-700 dark:text-violet-300'
+                                                            : 'bg-gray-100 dark:bg-slate-800 text-gray-500 dark:text-gray-400'
+                                                    }`}>
+                                                        {memberIsVault ? 'Vault' : 'Outside'}
+                                                    </span>
+                                                )}
+                                            </div>
+                                            <p className="text-xs text-gray-500 dark:text-gray-400">
+                                                {isVaultTrip && memberIsVault
+                                                    ? `Vault left: ₹${(b.remainingVault ?? 0).toFixed(0)} / ₹${(b.openingVaultBalance ?? 0).toFixed(0)}`
+                                                    : (isMe ? 'Personal Balance' : 'Group Member')}
+                                            </p>
                                         </div>
                                     </div>
                                     <div className="text-right flex flex-col items-end gap-1">
@@ -492,14 +629,16 @@ const GroupDetail = () => {
 
                 {/* Expenses List */}
                 <div className="lg:col-span-2 space-y-4">
-                    <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
-                        <h2 className="text-xl font-bold text-gray-800 dark:text-white flex items-center gap-2">
-                            Expense History
-                            <span className="text-sm font-normal text-gray-500 dark:text-gray-400 bg-gray-100 dark:bg-slate-800 px-2 py-0.5 rounded-full">{expenses.length}</span>
-                            <span className="text-sm font-bold text-indigo-600 dark:text-indigo-400 bg-indigo-50 dark:bg-indigo-950/40 px-2 py-0.5 rounded-full ml-2">
-                                Total: ₹{filteredExpenses.reduce((acc, curr) => acc + curr.amount, 0).toFixed(2)}
-                            </span>
-                        </h2>
+                    <div className="flex flex-col gap-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                            <h2 className="text-lg sm:text-xl font-bold text-gray-800 dark:text-white flex items-center gap-2 flex-wrap">
+                                Expense History
+                                <span className="text-xs sm:text-sm font-normal text-gray-500 dark:text-gray-400 bg-gray-100 dark:bg-slate-800 px-2 py-0.5 rounded-full">{expenses.length}</span>
+                                <span className="text-xs sm:text-sm font-bold text-indigo-600 dark:text-indigo-400 bg-indigo-50 dark:bg-indigo-950/40 px-2.5 py-0.5 rounded-full">
+                                    Total: ₹{filteredExpenses.reduce((acc, curr) => acc + curr.amount, 0).toFixed(2)}
+                                </span>
+                            </h2>
+                        </div>
                         <div className="flex flex-wrap items-center gap-2">
                             <div className="flex bg-gray-100 dark:bg-slate-900 rounded-lg p-1 gap-1">
                                 <button
@@ -508,9 +647,9 @@ const GroupDetail = () => {
                                         setStartDate(format(startOfMonth(prev), 'yyyy-MM-dd'));
                                         setEndDate(format(endOfMonth(prev), 'yyyy-MM-dd'));
                                     }}
-                                    className="px-3 py-1 text-xs font-medium text-gray-600 dark:text-gray-300 hover:bg-white dark:hover:bg-slate-800 hover:shadow-sm rounded-md transition-all cursor-pointer"
+                                    className="px-2.5 py-1 text-xs font-medium text-gray-600 dark:text-gray-300 hover:bg-white dark:hover:bg-slate-800 hover:shadow-sm rounded-md transition-all cursor-pointer"
                                 >
-                                    Previous Month
+                                    Prev Month
                                 </button>
                                 <button
                                     onClick={() => {
@@ -518,15 +657,15 @@ const GroupDetail = () => {
                                         setStartDate(format(startOfMonth(now), 'yyyy-MM-dd'));
                                         setEndDate(format(endOfMonth(now), 'yyyy-MM-dd'));
                                     }}
-                                    className="px-3 py-1 text-xs font-medium text-gray-600 dark:text-gray-300 hover:bg-white dark:hover:bg-slate-800 hover:shadow-sm rounded-md transition-all cursor-pointer"
+                                    className="px-2.5 py-1 text-xs font-medium text-gray-600 dark:text-gray-300 hover:bg-white dark:hover:bg-slate-800 hover:shadow-sm rounded-md transition-all cursor-pointer"
                                 >
-                                    Ongoing Month
+                                    This Month
                                 </button>
                             </div>
-                            <div className="flex items-center gap-2 bg-white dark:bg-slate-900 p-1 rounded-lg border border-gray-200 dark:border-slate-800 shadow-sm">
+                            <div className="flex items-center gap-1.5 bg-white dark:bg-slate-900 p-1 rounded-lg border border-gray-200 dark:border-slate-800 shadow-sm max-w-full overflow-x-auto">
                                 <input
                                     type="date"
-                                    className="text-xs border-none focus:ring-0 text-gray-600 dark:text-gray-300 bg-transparent"
+                                    className="text-xs border-none focus:ring-0 text-gray-600 dark:text-gray-300 bg-transparent min-w-0"
                                     value={startDate}
                                     onChange={(e) => setStartDate(e.target.value)}
                                     title="Start Date"
@@ -534,15 +673,15 @@ const GroupDetail = () => {
                                 <span className="text-gray-400 dark:text-gray-600">-</span>
                                 <input
                                     type="date"
-                                    className="text-xs border-none focus:ring-0 text-gray-600 dark:text-gray-300 bg-transparent"
+                                    className="text-xs border-none focus:ring-0 text-gray-600 dark:text-gray-300 bg-transparent min-w-0"
                                     value={endDate}
                                     onChange={(e) => setEndDate(e.target.value)}
                                     title="End Date"
                                 />
                             </div>
-                            <div className="flex items-center gap-2">
+                            <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
                                 <select 
-                                    className="text-xs bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-800 text-gray-600 dark:text-gray-300 rounded-lg p-1.5 focus:ring-2 focus:ring-indigo-500 outline-none shadow-sm"
+                                    className="flex-1 sm:flex-none text-xs bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-800 text-gray-600 dark:text-gray-300 rounded-lg p-1.5 focus:ring-2 focus:ring-indigo-500 outline-none shadow-sm"
                                     value={sortBy}
                                     onChange={(e) => setSortBy(e.target.value)}
                                 >
@@ -552,7 +691,7 @@ const GroupDetail = () => {
                                     <option value="amount-asc">Amount (Low to High)</option>
                                 </select>
                                 <select 
-                                    className="text-xs bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-800 text-gray-600 dark:text-gray-300 rounded-lg p-1.5 focus:ring-2 focus:ring-indigo-500 outline-none shadow-sm"
+                                    className="flex-1 sm:flex-none text-xs bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-800 text-gray-600 dark:text-gray-300 rounded-lg p-1.5 focus:ring-2 focus:ring-indigo-500 outline-none shadow-sm"
                                     value={filterPaidBy}
                                     onChange={(e) => setFilterPaidBy(e.target.value)}
                                 >
@@ -563,7 +702,7 @@ const GroupDetail = () => {
                                     })}
                                 </select>
                                 <select 
-                                    className="text-xs bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-800 text-gray-600 dark:text-gray-300 rounded-lg p-1.5 focus:ring-2 focus:ring-indigo-500 outline-none shadow-sm"
+                                    className="flex-1 sm:flex-none text-xs bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-800 text-gray-600 dark:text-gray-300 rounded-lg p-1.5 focus:ring-2 focus:ring-indigo-500 outline-none shadow-sm"
                                     value={filterSplitWith}
                                     onChange={(e) => setFilterSplitWith(e.target.value)}
                                 >
@@ -577,173 +716,246 @@ const GroupDetail = () => {
                         </div>
                     </div>
                     <div className="space-y-3">
-                        {filteredExpenses.map((exp) => (
-                            <div key={exp._id} className="glass-card p-5 rounded-xl hover:shadow-md transition-all group border border-gray-100 dark:border-slate-850 relative">
-                                <div className="absolute top-4 right-4 flex gap-2">
-                                    {!isFrozen && (
-                                    <>
-                                    <button
-                                        onClick={() => handleEditExpense(exp)}
-                                        className="p-2 bg-indigo-50 dark:bg-indigo-950/40 text-indigo-600 dark:text-indigo-400 rounded-lg hover:bg-indigo-100 dark:hover:bg-indigo-950/80 transition-colors cursor-pointer"
-                                        title="Edit Expense"
-                                    >
-                                        <Pencil size={16} />
-                                    </button>
-                                    <button
-                                        onClick={() => handleDeleteExpense(exp._id)}
-                                        className="p-2 bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-450 rounded-lg hover:bg-rose-100 dark:hover:bg-rose-950/80 transition-colors cursor-pointer"
-                                        title="Delete Expense"
-                                    >
-                                        <Trash2 size={16} />
-                                    </button>
-                                    </>
-                                    )}
-                                </div>
-                                <div className="flex items-center justify-between pr-20">
-                                    <div className="flex items-center gap-4">
+                        {filteredExpenses.map((exp) => {
+                            const updatedTime = exp.lastUpdatedAt || exp.updatedAt;
+                            const createdTime = exp.createdAt;
+                            const wasEdited = Boolean(
+                                updatedTime && createdTime && (new Date(updatedTime).getTime() - new Date(createdTime).getTime() > 2000)
+                            );
+                            const actorName = exp.updatedBy?.name || exp.enteredBy?.name || null;
+
+                            return (
+                            <div key={exp._id} className="glass-card p-3.5 sm:p-5 rounded-xl hover:shadow-md transition-all group border border-gray-100 dark:border-slate-850">
+                                {/* Top Row: Avatar + Title/Payer + Action Buttons */}
+                                <div className="flex items-start justify-between gap-2.5 sm:gap-3">
+                                    <div className="flex items-start gap-2.5 sm:gap-3.5 min-w-0 flex-1">
                                         {exp.payerId ? (
                                             <Avatar
                                                 user={exp.payerId}
-                                                size="w-12 h-12"
-                                                className="shadow-sm flex-shrink-0"
+                                                size="w-9 h-9 sm:w-11 sm:h-11"
+                                                className="shadow-sm flex-shrink-0 mt-0.5"
                                             />
                                         ) : (
-                                            <div className="w-12 h-12 rounded-full bg-gradient-to-br from-indigo-500 to-purple-600 text-white border border-gray-200 dark:border-slate-800/80 flex items-center justify-center font-bold text-sm shadow-sm flex-shrink-0">
+                                            <div className="w-9 h-9 sm:w-11 sm:h-11 rounded-full bg-gradient-to-br from-indigo-500 to-purple-600 text-white border border-gray-200 dark:border-slate-800/80 flex items-center justify-center font-bold text-xs sm:text-sm shadow-sm flex-shrink-0 mt-0.5">
                                                 {exp.payerGuestName?.charAt(0).toUpperCase() || '?'}
                                             </div>
                                         )}
                                         <div className="min-w-0 flex-1">
-                                            <p className="font-bold text-gray-800 dark:text-white text-lg break-words">{exp.description}</p>
-                                            <p className="text-sm text-gray-500 dark:text-gray-400 flex items-center gap-1 flex-wrap mb-1">
-                                                <span className="font-medium text-indigo-600 dark:text-indigo-400">{exp.payerId ? exp.payerId.name : exp.payerGuestName}</span> paid
-                                                <span className="font-bold text-gray-700 dark:text-gray-200 ml-1">₹{exp.amount.toFixed(2)}</span>
-                                                {expenseMeta[exp._id]?.category && (
-                                                    <span className="text-xs bg-gray-100 dark:bg-slate-800 text-gray-600 dark:text-gray-300 px-2 py-0.5 rounded-full ml-1">
-                                                        {expenseMeta[exp._id].category}
-                                                    </span>
-                                                )}
-                                                {expenseMeta[exp._id]?.paymentMethodName && expenseMeta[exp._id].paymentMethodName !== 'Unspecified' && (
-                                                    <span className="text-xs bg-purple-50 dark:bg-purple-950/40 text-purple-600 dark:text-purple-400 px-2 py-0.5 rounded-full">
-                                                        {expenseMeta[exp._id].paymentMethodName}
+                                            <p className="font-bold text-gray-800 dark:text-white text-sm sm:text-base leading-snug break-words flex items-center gap-1.5 flex-wrap">
+                                                <span>{exp.description}</span>
+                                                {isVaultTrip && exp.fundingSource === 'treasury' && (
+                                                    <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-violet-100 dark:bg-violet-950/60 text-violet-700 dark:text-violet-300 inline-flex items-center gap-1">
+                                                        <VaultIcon size={10} /> Treasury
                                                     </span>
                                                 )}
                                             </p>
-                                            
-                                            {/* Shared splits avatars */}
-                                            <div className="flex items-center gap-1.5 mt-2 flex-wrap relative">
-                                                <span className="text-xs text-gray-400 dark:text-gray-500 font-medium">Split with:</span>
-                                                <div 
-                                                    className="flex -space-x-1.5 overflow-hidden cursor-pointer p-0.5 rounded hover:bg-gray-100 dark:hover:bg-slate-800/40 transition-colors relative"
-                                                    onMouseEnter={() => setActiveSplitPopup(exp._id)}
-                                                    onMouseLeave={() => setActiveSplitPopup(null)}
-                                                    onClick={(e) => {
-                                                        e.stopPropagation();
-                                                        setActiveSplitPopup(prev => prev === exp._id ? null : exp._id);
-                                                    }}
-                                                >
-                                                    {exp.splits.map((split, sIdx) => {
-                                                        const key = split.userId?._id || split.guestName || sIdx;
-                                                        if (split.userId) {
-                                                            return (
-                                                                <Avatar
-                                                                    key={key}
-                                                                    user={split.userId}
-                                                                    size="w-5 h-5"
-                                                                    className="border border-white dark:border-slate-800 shadow-sm"
-                                                                    title={split.userId.name}
-                                                                />
-                                                            );
-                                                        } else {
-                                                            return (
-                                                                <div
-                                                                    key={key}
-                                                                    className="w-5 h-5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 flex items-center justify-center text-[9px] font-bold border border-white dark:border-slate-800 shadow-sm"
-                                                                    title={`${split.guestName} (Guest)`}
-                                                                >
-                                                                    {split.guestName?.charAt(0).toUpperCase() || '?'}
-                                                                </div>
-                                                            );
-                                                        }
-                                                    })}
-                                                </div>
-
-                                                {/* Tooltip Popup */}
-                                                {activeSplitPopup === null && false}
-
-                                                {activeSplitPopup === exp._id && (
-                                                    <div 
-                                                        className="absolute left-0 bottom-full mb-2 w-56 bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-800 rounded-xl p-4 shadow-xl z-30 animate-fade-in text-left cursor-default"
-                                                        onClick={(e) => e.stopPropagation()}
-                                                    >
-                                                        <div className="text-[10px] font-bold text-gray-400 dark:text-gray-500 uppercase tracking-wider mb-2">Split Details</div>
-                                                        
-                                                        {/* Paid By info */}
-                                                        <div className="flex flex-col gap-0.5 mb-3 pb-2 border-b border-gray-100 dark:border-slate-850">
-                                                            <span className="text-[9px] font-semibold text-gray-400 dark:text-gray-500 uppercase">Paid By</span>
-                                                            <span className="text-xs font-bold text-indigo-600 dark:text-indigo-400 truncate">
-                                                                {exp.payerId ? exp.payerId.name : exp.payerGuestName} (₹{exp.amount.toFixed(2)})
-                                                            </span>
-                                                        </div>
-
-                                                        {/* Splits List */}
-                                                        <div className="space-y-1.5">
-                                                            <span className="text-[9px] font-semibold text-gray-400 dark:text-gray-500 uppercase tracking-wider block">Split Breakdown</span>
-                                                            <div className="max-h-32 overflow-y-auto space-y-1.5 pr-1 custom-scrollbar">
-                                                                {exp.splits.map((split, sIdx) => (
-                                                                    <div key={sIdx} className="flex justify-between items-center text-xs">
-                                                                        <span className="text-gray-600 dark:text-gray-300 truncate max-w-[110px]">
-                                                                            {split.userId ? split.userId.name : `${split.guestName} (Guest)`}
-                                                                        </span>
-                                                                        <span className="font-semibold text-gray-800 dark:text-gray-200">
-                                                                            ₹{split.amount.toFixed(2)}
-                                                                        </span>
-                                                                    </div>
-                                                                ))}
-                                                            </div>
-                                                        </div>
-                                                    </div>
+                                            <p className="text-xs sm:text-sm text-gray-500 dark:text-gray-400 flex items-center gap-1 flex-wrap mt-0.5">
+                                                {isVaultTrip && exp.fundingSource === 'treasury' ? (
+                                                    <span className="font-medium text-violet-600 dark:text-violet-400">
+                                                        Vault Treasury ({group.tripAdminId?.name || (exp.payerId ? exp.payerId.name : 'Admin')})
+                                                    </span>
+                                                ) : (
+                                                    <span className="font-medium text-indigo-600 dark:text-indigo-400">
+                                                        {exp.payerId ? exp.payerId.name : exp.payerGuestName}
+                                                    </span>
                                                 )}
-                                            </div>
-                                            {(() => {
-                                                const mySplit = exp.splits.find(s => s.userId && s.userId._id === user.id);
-                                                const isPayer = exp.payerId && exp.payerId._id === user.id;
-                                                if (mySplit || isPayer) {
-                                                    return (
-                                                        <button
-                                                            onClick={() => setTaggingExpense(exp)}
-                                                            className="mt-2 text-xs flex items-center gap-1 text-indigo-600 dark:text-indigo-400 hover:text-indigo-800 dark:hover:text-indigo-300 font-medium cursor-pointer"
-                                                        >
-                                                            <Tag size={12} />
-                                                            {expenseMeta[exp._id] ? 'Edit my tags' : 'Tag for my ledger'}
-                                                        </button>
-                                                    );
-                                                }
-                                                return null;
-                                            })()}
+                                                <span>paid</span>
+                                                <span className="font-bold text-gray-800 dark:text-gray-100">₹{exp.amount.toFixed(2)}</span>
+                                            </p>
                                         </div>
                                     </div>
-                                    <div className="text-right">
-                                        <p className="text-sm font-medium text-gray-400 dark:text-gray-500 mb-1">{format(new Date(exp.date), 'MMM dd')}</p>
+
+                                    {/* Right: Date + Edit/Delete buttons cleanly aligned */}
+                                    <div className="flex items-center gap-1.5 flex-shrink-0">
+                                        <span className="text-[11px] sm:text-xs font-medium text-gray-400 dark:text-gray-500 mr-0.5 whitespace-nowrap">
+                                            {formatISTShortDate(exp.date)}
+                                        </span>
+                                        {!isFrozen && (
+                                            <>
+                                                <button
+                                                    onClick={() => handleEditExpense(exp)}
+                                                    className="p-1.5 sm:p-2 bg-indigo-50 dark:bg-indigo-950/40 text-indigo-600 dark:text-indigo-400 rounded-lg hover:bg-indigo-100 dark:hover:bg-indigo-950/80 transition-colors cursor-pointer"
+                                                    title="Edit Expense"
+                                                >
+                                                    <Pencil size={14} className="sm:w-4 sm:h-4" />
+                                                </button>
+                                                <button
+                                                    onClick={() => handleDeleteExpense(exp._id)}
+                                                    className="p-1.5 sm:p-2 bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-450 rounded-lg hover:bg-rose-100 dark:hover:bg-rose-950/80 transition-colors cursor-pointer"
+                                                    title="Delete Expense"
+                                                >
+                                                    <Trash2 size={14} className="sm:w-4 sm:h-4" />
+                                                </button>
+                                            </>
+                                        )}
+                                    </div>
+                                </div>
+
+                                {/* Optional Meta Tags Row */}
+                                {(
+                                    (isVaultTrip && vaultLedger?.expenseBreakdowns?.[exp._id]?.totalVaultCovered > 0) ||
+                                    expenseMeta[exp._id]?.category ||
+                                    (expenseMeta[exp._id]?.paymentMethodName && expenseMeta[exp._id].paymentMethodName !== 'Unspecified')
+                                ) && (
+                                    <div className="flex items-center gap-1.5 flex-wrap mt-2 pl-0 sm:pl-14">
+                                        {isVaultTrip && vaultLedger?.expenseBreakdowns?.[exp._id]?.totalVaultCovered > 0 && (
+                                            <span className="text-[10px] sm:text-[11px] font-semibold bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400 px-2 py-0.5 rounded-full">
+                                                Vault covered ₹{vaultLedger.expenseBreakdowns[exp._id].totalVaultCovered.toFixed(2)}
+                                            </span>
+                                        )}
+                                        {expenseMeta[exp._id]?.category && (
+                                            <span className="text-[10px] sm:text-xs bg-gray-100 dark:bg-slate-800 text-gray-600 dark:text-gray-300 px-2 py-0.5 rounded-full">
+                                                {expenseMeta[exp._id].category}
+                                            </span>
+                                        )}
+                                        {expenseMeta[exp._id]?.paymentMethodName && expenseMeta[exp._id].paymentMethodName !== 'Unspecified' && (
+                                            <span className="text-[10px] sm:text-xs bg-purple-50 dark:bg-purple-950/40 text-purple-600 dark:text-purple-400 px-2 py-0.5 rounded-full">
+                                                {expenseMeta[exp._id].paymentMethodName}
+                                            </span>
+                                        )}
+                                    </div>
+                                )}
+
+                                {/* Middle Row: Splits + Tag Button on Left | Lent/Owe/Vault Status Pill on Right */}
+                                <div className="flex flex-wrap items-center justify-between gap-2 mt-2.5 pl-0 sm:pl-14">
+                                    <div className="flex items-center gap-2.5 flex-wrap relative">
+                                        <div className="flex items-center gap-1.5 relative">
+                                            <span className="text-[11px] sm:text-xs text-gray-400 dark:text-gray-500 font-medium">Split:</span>
+                                            <div 
+                                                className="flex -space-x-1.5 overflow-hidden cursor-pointer p-0.5 rounded hover:bg-gray-100 dark:hover:bg-slate-800/40 transition-colors relative"
+                                                onMouseEnter={() => setActiveSplitPopup(exp._id)}
+                                                onMouseLeave={() => setActiveSplitPopup(null)}
+                                                onClick={(e) => {
+                                                    e.stopPropagation();
+                                                    setActiveSplitPopup(prev => prev === exp._id ? null : exp._id);
+                                                }}
+                                            >
+                                                {exp.splits.map((split, sIdx) => {
+                                                    const key = split.userId?._id || split.guestName || sIdx;
+                                                    if (split.userId) {
+                                                        return (
+                                                            <Avatar
+                                                                key={key}
+                                                                user={split.userId}
+                                                                size="w-5 h-5"
+                                                                className="border border-white dark:border-slate-800 shadow-sm"
+                                                                title={split.userId.name}
+                                                            />
+                                                        );
+                                                    } else {
+                                                        return (
+                                                            <div
+                                                                key={key}
+                                                                className="w-5 h-5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 flex items-center justify-center text-[9px] font-bold border border-white dark:border-slate-800 shadow-sm"
+                                                                title={`${split.guestName} (Guest)`}
+                                                            >
+                                                                {split.guestName?.charAt(0).toUpperCase() || '?'}
+                                                            </div>
+                                                        );
+                                                    }
+                                                })}
+                                            </div>
+
+                                            {activeSplitPopup === exp._id && (
+                                                <div 
+                                                    className="absolute left-0 bottom-full mb-2 w-56 max-w-[calc(100vw-3rem)] bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-800 rounded-xl p-3.5 shadow-xl z-30 animate-fade-in text-left cursor-default"
+                                                    onClick={(e) => e.stopPropagation()}
+                                                >
+                                                    <div className="text-[10px] font-bold text-gray-400 dark:text-gray-500 uppercase tracking-wider mb-2">Split Details</div>
+                                                    
+                                                    <div className="flex flex-col gap-0.5 mb-2.5 pb-2 border-b border-gray-100 dark:border-slate-850">
+                                                        <span className="text-[9px] font-semibold text-gray-400 dark:text-gray-500 uppercase">Paid By</span>
+                                                        <span className="text-xs font-bold text-indigo-600 dark:text-indigo-400 truncate">
+                                                            {exp.payerId ? exp.payerId.name : exp.payerGuestName} (₹{exp.amount.toFixed(2)})
+                                                        </span>
+                                                    </div>
+
+                                                    <div className="space-y-1.5">
+                                                        <span className="text-[9px] font-semibold text-gray-400 dark:text-gray-500 uppercase tracking-wider block">Split Breakdown</span>
+                                                        <div className="max-h-32 overflow-y-auto space-y-1.5 pr-1 custom-scrollbar">
+                                                            {exp.splits.map((split, sIdx) => (
+                                                                <div key={sIdx} className="flex justify-between items-center text-xs gap-2">
+                                                                    <span className="text-gray-600 dark:text-gray-300 truncate max-w-[115px]">
+                                                                        {split.userId ? split.userId.name : `${split.guestName} (Guest)`}
+                                                                    </span>
+                                                                    <span className="font-semibold text-gray-800 dark:text-gray-200 whitespace-nowrap">
+                                                                        ₹{split.amount.toFixed(2)}
+                                                                    </span>
+                                                                </div>
+                                                            ))}
+                                                        </div>
+                                                    </div>
+                                                </div>
+                                            )}
+                                        </div>
+
                                         {(() => {
                                             const mySplit = exp.splits.find(s => s.userId && s.userId._id === user.id);
                                             const isPayer = exp.payerId && exp.payerId._id === user.id;
+                                            if (mySplit || isPayer) {
+                                                return (
+                                                    <button
+                                                        onClick={() => setTaggingExpense(exp)}
+                                                        className="text-[11px] sm:text-xs flex items-center gap-1 text-indigo-600 dark:text-indigo-400 hover:text-indigo-800 dark:hover:text-indigo-300 font-medium cursor-pointer"
+                                                    >
+                                                        <Tag size={11} />
+                                                        {expenseMeta[exp._id] ? 'Edit tags' : 'Tag'}
+                                                    </button>
+                                                );
+                                            }
+                                            return null;
+                                        })()}
+                                    </div>
+
+                                    {/* User Impact Pill */}
+                                    <div className="flex items-center gap-1.5 flex-wrap">
+                                        {(() => {
+                                            const mySplit = exp.splits.find(s => s.userId && s.userId._id === user.id);
+                                            const isPayer = exp.payerId && exp.payerId._id === user.id;
+
+                                            if (isVaultTrip && vaultLedger?.expenseBreakdowns?.[exp._id]) {
+                                                const bd = vaultLedger.expenseBreakdowns[exp._id];
+                                                const myBd = bd.splits.find(s => s.key === user.id);
+                                                return (
+                                                    <>
+                                                        {myBd && myBd.vaultCovered > 0.01 && (
+                                                            <div className="flex items-center gap-1 text-violet-700 dark:text-violet-300 bg-violet-50 dark:bg-violet-950/30 px-2 py-0.5 rounded-lg whitespace-nowrap">
+                                                                <VaultIcon size={11} />
+                                                                <span className="text-[11px] sm:text-xs font-bold">Vault: ₹{myBd.vaultCovered.toFixed(2)}</span>
+                                                            </div>
+                                                        )}
+                                                        {myBd && myBd.shortfall > 0.01 && (exp.fundingSource === 'treasury' || !isPayer) && (
+                                                            <div className="flex items-center gap-1 text-rose-500 dark:text-rose-400 bg-rose-50 dark:bg-rose-950/20 px-2 py-0.5 rounded-lg whitespace-nowrap">
+                                                                <ArrowDownLeft size={11} />
+                                                                <span className="text-[11px] sm:text-xs font-bold">You owe ₹{myBd.shortfall.toFixed(2)}</span>
+                                                            </div>
+                                                        )}
+                                                        {exp.fundingSource !== 'treasury' && isPayer && (
+                                                            <div className="flex items-center gap-1 text-emerald-600 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/20 px-2 py-0.5 rounded-lg whitespace-nowrap">
+                                                                <ArrowUpRight size={11} />
+                                                                <span className="text-[11px] sm:text-xs font-bold">Paid ₹{exp.amount.toFixed(2)}</span>
+                                                            </div>
+                                                        )}
+                                                    </>
+                                                );
+                                            }
 
                                             if (isPayer) {
                                                 const myShare = mySplit ? mySplit.amount : 0;
                                                 const lentAmount = exp.amount - myShare;
                                                 if (lentAmount > 0.01) {
                                                     return (
-                                                        <div className="flex items-center gap-1 text-emerald-600 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/20 px-2 py-1 rounded-lg">
-                                                            <ArrowUpRight size={14} />
-                                                            <span className="text-xs font-bold">You lent ₹{lentAmount.toFixed(2)}</span>
+                                                        <div className="flex items-center gap-1 text-emerald-600 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/20 px-2 py-0.5 rounded-lg whitespace-nowrap">
+                                                            <ArrowUpRight size={12} />
+                                                            <span className="text-[11px] sm:text-xs font-bold">You lent ₹{lentAmount.toFixed(2)}</span>
                                                         </div>
                                                     );
                                                 }
                                             } else if (mySplit) {
                                                 return (
-                                                    <div className="flex items-center gap-1 text-rose-500 dark:text-rose-450 bg-rose-50 dark:bg-rose-950/20 px-2 py-1 rounded-lg">
-                                                        <ArrowDownLeft size={14} />
-                                                        <span className="text-xs font-bold">You owe ₹{mySplit.amount.toFixed(2)}</span>
+                                                    <div className="flex items-center gap-1 text-rose-500 dark:text-rose-450 bg-rose-50 dark:bg-rose-950/20 px-2 py-0.5 rounded-lg whitespace-nowrap">
+                                                        <ArrowDownLeft size={12} />
+                                                        <span className="text-[11px] sm:text-xs font-bold">You owe ₹{mySplit.amount.toFixed(2)}</span>
                                                     </div>
                                                 );
                                             }
@@ -751,8 +963,24 @@ const GroupDetail = () => {
                                         })()}
                                     </div>
                                 </div>
+
+                                {/* Subtle Bottom Audit Footer: Expense IST Time + Last Updated By & When */}
+                                <div className="mt-2.5 pt-2 border-t border-gray-100/80 dark:border-slate-800/70 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[10px] sm:text-[11px] text-gray-400 dark:text-gray-500">
+                                    <span className="inline-flex items-center gap-1">
+                                        <Clock size={10} className="opacity-70" />
+                                        {formatISTDateTime(exp.date)}
+                                    </span>
+                                    {(actorName || updatedTime) && (
+                                        <span className="truncate max-w-full">
+                                            {wasEdited ? 'Last updated' : 'Added'}
+                                            {actorName ? ` by ${actorName}` : ''}
+                                            {updatedTime ? ` · ${formatISTDateTime(updatedTime)}` : ''}
+                                        </span>
+                                    )}
+                                </div>
                             </div>
-                        ))}
+                            );
+                        })}
                         {filteredExpenses.length === 0 && expenses.length > 0 && (
                             <div className="text-center py-12 text-gray-400 dark:text-gray-500 bg-gray-50/20 dark:bg-slate-900/20 rounded-xl border border-dashed border-gray-200 dark:border-slate-800/80">
                                 No expenses match your filters.
@@ -776,6 +1004,7 @@ const GroupDetail = () => {
                 isOpen={isExpenseModalOpen}
                 onClose={handleCloseModal}
                 group={group}
+                vaultLedger={vaultLedger}
                 onExpenseAdded={fetchGroupData}
                 expenseToEdit={editingExpense}
             />
@@ -794,13 +1023,63 @@ const GroupDetail = () => {
                 onClose={() => setIsSettleModalOpen(false)}
                 onConfirm={executeSettleUp}
                 title="Settle Up"
-                message={`You are about to record a settlement of ₹${settleData?.amount.toFixed(2)} to ${settleData?.toName}.`}
+                message={`You are about to record a settlement of ₹${settleData?.amount.toFixed(2)}.`}
                 amount={settleData?.amount || 0}
                 paymentMethods={paymentMethods}
                 paymentMethodId={settlePaymentMethodId}
                 setPaymentMethodId={setSettlePaymentMethodId}
                 loading={isSettleLoading}
             />
+
+            {postTripSummary && (
+                <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center z-50 p-4 animate-fade-in">
+                    <div className="bg-white dark:bg-slate-900 rounded-2xl w-full max-w-md p-6 shadow-2xl border border-emerald-200 dark:border-emerald-900/60">
+                        <div className="text-center mb-5">
+                            <div className="w-14 h-14 mx-auto rounded-2xl bg-emerald-100 dark:bg-emerald-950/50 text-emerald-600 dark:text-emerald-400 flex items-center justify-center mb-3">
+                                <Award size={30} />
+                            </div>
+                            <h2 className="text-2xl font-bold text-gray-800 dark:text-white">Trip Closed!</h2>
+                            <p className="text-sm text-gray-500 mt-1">
+                                <strong>{postTripSummary.tripName}</strong> is now archived in Groups with a <strong>VAULT</strong> tag.
+                            </p>
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-3 mb-4">
+                            <div className="p-3 rounded-xl bg-gray-50 dark:bg-slate-950 border border-gray-100 dark:border-slate-800">
+                                <p className="text-[10px] font-bold uppercase text-gray-400">Total Trip Cost</p>
+                                <p className="text-lg font-bold text-gray-800 dark:text-white">₹{(postTripSummary.totalSpent || 0).toFixed(2)}</p>
+                            </div>
+                            <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-100 dark:border-emerald-900/40">
+                                <p className="text-[10px] font-bold uppercase text-emerald-600">Covered by Vault</p>
+                                <p className="text-lg font-bold text-emerald-700 dark:text-emerald-400">₹{(postTripSummary.totalTreasuryUsed || 0).toFixed(2)}</p>
+                            </div>
+                            <div className="p-3 rounded-xl bg-indigo-50 dark:bg-indigo-950/30 border border-indigo-100 dark:border-indigo-900/40">
+                                <p className="text-[10px] font-bold uppercase text-indigo-600">Extra Out-of-Pocket</p>
+                                <p className="text-lg font-bold text-indigo-700 dark:text-indigo-400">₹{(postTripSummary.totalPersonalSpent || 0).toFixed(2)}</p>
+                            </div>
+                            <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-100 dark:border-amber-900/40">
+                                <p className="text-[10px] font-bold uppercase text-amber-600">Carry-Forward Vault</p>
+                                <p className="text-lg font-bold text-amber-700 dark:text-amber-400">₹{(postTripSummary.remainingFund || 0).toFixed(2)}</p>
+                            </div>
+                        </div>
+
+                        <div className="flex gap-2.5">
+                            <Link
+                                to={`/vaults/${postTripSummary.vaultId}`}
+                                className="flex-1 py-2.5 text-center rounded-xl bg-violet-600 hover:bg-violet-700 text-white font-bold text-sm"
+                            >
+                                Return to Vault
+                            </Link>
+                            <button
+                                onClick={() => setPostTripSummary(null)}
+                                className="flex-1 py-2.5 rounded-xl bg-gray-100 dark:bg-slate-800 text-gray-700 dark:text-gray-200 font-semibold text-sm cursor-pointer"
+                            >
+                                Stay Here
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            )}
         </div>
     );
 };

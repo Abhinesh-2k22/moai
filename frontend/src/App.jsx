@@ -9,6 +9,8 @@ import Dashboard from './pages/Dashboard';
 import Analysis from './pages/Analysis';
 import Groups from './pages/Groups';
 import GroupDetail from './pages/GroupDetail';
+import Vaults from './pages/Vaults';
+import VaultDetail from './pages/VaultDetail';
 import Settlements from './pages/Settlements';
 import Notes from './pages/Notes';
 import Contacts from './pages/Contacts';
@@ -57,6 +59,8 @@ const App = () => {
                 <Route path="/" element={<Dashboard />} />
                 <Route path="/groups" element={<Groups />} />
                 <Route path="/groups/:id" element={<GroupDetail />} />
+                <Route path="/vaults" element={<Vaults />} />
+                <Route path="/vaults/:id" element={<VaultDetail />} />
                 <Route path="/analysis" element={<Analysis />} />
                 <Route path="/settlements" element={<Settlements />} />
                 <Route path="/contacts" element={<Contacts />} />
